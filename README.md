@@ -43,7 +43,9 @@ Hand-written JavaScript modules and tests live in `src/remill/`. The Docker
 asset build generates the Remill and IRC JavaScript/WebAssembly bundles and
 copies those generated files into that folder. `pnpm build:assets` also
 rebuilds the Lua executable and the `hello`/`ptr` test executables, copying
-their outputs into `public/`. This is a long, network-dependent build:
+their outputs into `public/`. The Docker build contexts are grouped under
+`native/` (`busybox/`, `lua/`, and `remill/`). This is a long, network-dependent
+build:
 
 ```powershell
 $env:JOBS = "8"
@@ -56,7 +58,7 @@ Set `JOBS` lower if Docker or LLVM is killed for lack of memory. Set
 To rebuild BusyBox separately:
 
 ```powershell
-docker build --output public busybox
+docker build --output public native/busybox
 ```
 
 After rebuilding assets, copy existing outputs without rebuilding them:

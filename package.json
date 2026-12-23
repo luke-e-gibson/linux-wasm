@@ -11,7 +11,7 @@
     "build:assets": "node scripts/build.js",
     "build:assets-copy": "node scripts/build.js --copy-only",
     "precompile": "node scripts/precompile.mjs",
-    "build-remill": "cd ./remill && docker build --target artifacts -o dist ."
+    "build-remill": "docker build --target artifacts -o native/remill/dist native/remill"
   },
   "devDependencies": {
     "typescript": "~7.1.2",

@@ -13,12 +13,13 @@ const firstWith = (dirs, file) => dirs.find((d) => d && existsSync(join(d, file)
 
 const remill = firstWith(
   [process.env.REMILL_DIR && resolve(process.env.REMILL_DIR),
-    join(root, 'remill'), join(root, 'remill', 'remill-wasm'), join(root, 'remill-wasm')],
-  'build-wasm.sh') ?? fail('cannot find build-wasm.sh; set REMILL_DIR');
-const irc = firstWith([join(remill, 'irc'), join(root, 'irc')], 'irc.cpp')
+    join(root, 'native', 'remill')],
+  'build-wasm.sh') ?? fail('cannot find build-wasm.sh under native/remill; set REMILL_DIR');
+const irc = firstWith([join(remill, 'irc')], 'irc.cpp')
   ?? fail('cannot find the irc folder (irc.tar.gz)');
-const linux = firstWith([join(remill, 'linux'), join(root, 'linux'), join(irc, 'linux')], 'hello.c')
+const linux = firstWith([join(remill, 'linux')], 'hello.c')
   ?? fail('cannot find the linux folder containing hello.c');
+const native = join(root, 'native');
 
 const docker = (...args) => {
   console.log(`\n> docker ${args.join(' ')}`);
@@ -40,7 +41,7 @@ if (!process.argv.includes('--copy-only')) {
   docker('build', ...jobs, '--target', 'artifacts', '--output', join(remill, 'dist'), remill);
   docker('build', ...jobs, '--target', 'wasm', '-t', 'remill-wasm-build', remill);
   docker('build', ...jobs, '--output', join(irc, 'dist-irc'), irc);
-  docker('build', '--output', join(root, 'lua', 'out'), join(root, 'lua'));
+  docker('build', '--output', join(native, 'lua', 'out'), join(native, 'lua'));
   for (const name of ['hello', 'ptr'])
     inContainer('gcc:14', 'gcc', '-static', '-nostdlib', '-ffreestanding', '-fno-pie',
       '-no-pie', '-O1', '-fno-stack-protector', '-mgeneral-regs-only', `${name}.c`, '-o', name);
@@ -57,7 +58,7 @@ const files = {
     join(remill, 'dist', 'share', 'remill', '22', 'semantics', 'amd64.bc'),
     join(out, 'builtins.a'),
   ],
-  public: [join(linux, 'hello'), join(linux, 'ptr'), join(root, 'lua', 'out', 'lua')],
+  public: [join(linux, 'hello'), join(linux, 'ptr'), join(native, 'lua', 'out', 'lua')],
 };
 
 const missing = Object.values(files).flat().filter((f) => !existsSync(f));

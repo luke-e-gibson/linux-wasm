@@ -74,6 +74,12 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     }
     if (nr === 218n) return 1n; // set_tid_address: our only thread id
     if (nr === 16n) return -25n; // ioctl: -ENOTTY, stdout isn't a terminal
+    
+    //TEMP
+    if (nr === 63n) return 0n; // uname: pretend to be Linux
+    if (nr === 99n) return 0n; // getpid: pretend to be pid 0
+    if (nr === 33n) return 0n; // access: pretend everything is accessible
+    
     out(`unimplemented syscall ${nr}\n`);
     return -38n; // -ENOSYS
   }
@@ -121,7 +127,8 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
         return mem;
       };
     }
-    if (name === '__remill_function_call' || name === '__remill_jump')
+    if (name === '__remill_function_call' || name === '__remill_jump' ||
+        name === '__remill_missing_block')
       return (_, pc, mem) => (dispatch(pc), mem);
     if (name === '__remill_function_return') return (_, pc, mem) => mem;
     if ((m = name.match(/^__remill_compare_exchange_memory_(8|16|32|64)$/))) {

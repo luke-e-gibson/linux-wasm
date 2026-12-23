@@ -63,20 +63,19 @@ export function runElf(buf, out = console.log, argv = ['program']) {
     worker.onmessage = async ({ data }) => {
       if (data.type === 'out') out(data.text);
       else if (data.type === 'exit') {
-        out(`Compiled ${count} functions in ${(total / 1000).toFixed(1)}s`);
+        console.log(`Compiled ${count} functions in ${(total / 1000).toFixed(1)}s`);
         done(resolve, data.status);
       }
-      else if (data.type === 'error') done(reject, new Error(data.message));
+      else if (data.type === 'error')  done(reject, new Error(data.message));
       else {
         try {
           // The total isn't known up front: functions are found as they're called.
           const label = `${names.get(data.pc) ?? 'function'} (0x${data.pc.toString(16)})`;
-          out(`Compiling #${++count}: ${label}`);
           const started = performance.now();
           const wasm = await translate(code, data.pc, data.base);
           const ms = performance.now() - started;
           total += ms;
-          out(`Compiled #${count}: ${label} in ${ms.toFixed(0)}ms`);
+          console.log(`Compiled #${count++}: ${label} in ${ms.toFixed(0)}ms`);
           shared.set(wasm);
           ctrl[1] = wasm.length;
           Atomics.store(ctrl, 0, 1);

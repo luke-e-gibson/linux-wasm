@@ -17,8 +17,8 @@ const remill = firstWith(
   'build-wasm.sh') ?? fail('cannot find build-wasm.sh; set REMILL_DIR');
 const irc = firstWith([join(remill, 'irc'), join(root, 'irc')], 'irc.cpp')
   ?? fail('cannot find the irc folder (irc.tar.gz)');
-const linux = firstWith([join(remill, 'linux'), join(root, 'linux'), join(irc, 'linux')], 'linux.js')
-  ?? fail('cannot find the linux folder (linux.tar.gz)');
+const linux = firstWith([join(remill, 'linux'), join(root, 'linux'), join(irc, 'linux')], 'hello.c')
+  ?? fail('cannot find the linux folder containing hello.c');
 
 const docker = (...args) => {
   console.log(`\n> docker ${args.join(' ')}`);
@@ -52,10 +52,6 @@ const files = {
   'src/remill': [
     join(web, 'remill-lift-22.js'), join(web, 'remill-lift-22.wasm'),
     join(out, 'irc.js'), join(out, 'irc.wasm'),
-    join(linux, 'remill.js'), join(linux, 'compile.js'), join(linux, 'linux.js'),
-    join(linux, 'filesystem.js'), join(linux, 'function-cache.js'),
-    join(linux, 'precompiled-cache.js'), join(linux, 'wasm.js'), join(linux, 'guest.js'),
-    join(linux, 'guest-worker.js'), join(linux, 'runner.js'),
   ],
   'public/remill': [
     join(remill, 'dist', 'share', 'remill', '22', 'semantics', 'amd64.bc'),

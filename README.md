@@ -19,10 +19,12 @@ pnpm install
 
 ## Front-end development
 
-The generated Remill and ELF assets are already checked out in this repository,
-so the normal development build does not need Docker:
+Generate the browser runtime assets with Docker before the first development
+build. The generated JavaScript and WebAssembly bundles are copied into
+`src/remill/` and are not committed:
 
 ```powershell
+pnpm build:assets
 pnpm dev
 ```
 
@@ -37,9 +39,11 @@ The production output is written to `dist/`.
 
 ## Rebuild native and WebAssembly assets
 
-`pnpm build:assets` rebuilds the Remill WebAssembly lifter, IRC compiler,
-Lua executable, and the `hello`/`ptr` test executables, then copies their
-outputs into `src/` and `public/`. This is a long, network-dependent build:
+Hand-written JavaScript modules and tests live in `src/remill/`. The Docker
+asset build generates the Remill and IRC JavaScript/WebAssembly bundles and
+copies those generated files into that folder. `pnpm build:assets` also
+rebuilds the Lua executable and the `hello`/`ptr` test executables, copying
+their outputs into `public/`. This is a long, network-dependent build:
 
 ```powershell
 $env:JOBS = "8"

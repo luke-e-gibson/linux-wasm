@@ -20,7 +20,7 @@ export async function liftFunction(code, pc, ranges) {
     end = Math.min(end, Number(range.end - code.addr));
   }
   const bytes = code.bytes.subarray(start, end);
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const hex = Array.from(bytes, (b: number) => b.toString(16).padStart(2, '0')).join('');
   return lift(hex, Number(code.addr) + start, Number(pc));
 }
 
@@ -66,7 +66,12 @@ export function symbols(v) {
   return { names, ranges };
 }
 
-function precacheEntry(disk, url) {
+type DiskEntry = {
+  contents?: { url?: string };
+  precached?: any;
+};
+
+function precacheEntry(disk: { files?: Record<string, DiskEntry> } | null, url: string) {
   return Object.values(disk?.files ?? {}).find((entry) => entry?.contents?.url === url);
 }
 
@@ -77,7 +82,7 @@ function preloadProgress(loaded, total) {
 
 /** Run an ELF with precached modules and lazy on-demand translation. */
 export async function runElf(buf, out = console.log, argv = ['program'], attachInput = null,
-  env = {}, applets = [], disk = null) {
+  env = {}, applets = [], disk: { files?: Record<string, DiskEntry> } | null = null) {
   if (!crossOriginIsolated) throw new Error('set the COOP and COEP headers in vite.config');
   const image = loadElf(buf);
   const { entry, code, segments, phdr } = image;

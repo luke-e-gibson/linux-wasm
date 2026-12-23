@@ -1,13 +1,21 @@
 const SLOT = 65536;
 const MAX_WASM32_BYTES = 0x100000000;
 
-export function inExecutableSegment(image, address) {
+export function inExecutableSegment(
+  image: { code: { addr: bigint; bytes: { length: number } } },
+  address: bigint) {
   return address >= image.code.addr &&
     address < image.code.addr + BigInt(image.code.bytes.length);
 }
 
-export async function compileFunctions(image, initialFunctions, ranges, translate,
-  onProgress = console.log, onFailure = console.error) {
+export async function compileFunctions(
+  image: { code: { addr: bigint; bytes: { length: number } } },
+  initialFunctions: Map<bigint, string>,
+  ranges: any,
+  translate: (code: any, address: bigint, memoryBase: number,
+    ranges: any) => Promise<Uint8Array> | Uint8Array,
+  onProgress: (...args: any[]) => void = console.log,
+  onFailure: (message: string) => void = console.error) {
   const functions = new Map(initialFunctions);
   const ordered = [...functions].sort(([left], [right]) =>
     left < right ? -1 : left > right ? 1 : 0);

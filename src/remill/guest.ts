@@ -1,5 +1,5 @@
 // The runtime: guest memory, Remill intrinsics, syscalls and the dispatcher.
-import { VirtualFilesystem } from './filesystem.ts';
+import { VirtualFilesystem, type FilesystemNode } from './filesystem.ts';
 import { loadElf } from './linux.ts';
 
 const STATE = 1024; // where remill's State struct lives in wasm memory
@@ -13,9 +13,65 @@ const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 59n, 80n, 81n, 82n
 const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
   r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
 
-export class Exit { constructor(status) { this.status = status; } }
+type PrecompiledBase = [string, number];
+type ProgramHeaderInfo = { addr?: bigint; count?: bigint };
+type NodeDescriptor = {
+  kind: 'node';
+  node: FilesystemNode;
+  path: string;
+  flags: number;
+  offset: number;
+  dirIndex: number;
+};
+type StdioDescriptor = { kind: 'stdin' | 'stdout' | 'stderr'; offset: number };
+type FileDescriptor = NodeDescriptor | StdioDescriptor;
+type Process = {
+  pid: number;
+  parentPid: number;
+  processGroup: number;
+  imageId: string;
+  pages: Map<bigint, Uint8Array>;
+  precompiledBases: PrecompiledBase[];
+  brk: bigint;
+  mapped: bigint;
+  signalMask: bigint;
+  signalActions: Map<bigint, bigint[]>;
+  cwd: string;
+  fds: Map<number, FileDescriptor>;
+  children: Map<number, SharedArrayBuffer>;
+  childSignal: SharedArrayBuffer;
+  exited: boolean;
+  exitStatus: number;
+  umask: number;
+  argv?: string[];
+  env?: Record<string, string>;
+};
+type LoadFileResult = {
+  bytes?: Uint8Array;
+  precompiledBases?: PrecompiledBase[];
+  error?: number;
+};
+type ProcessHooks = {
+  precompiledBases?: PrecompiledBase[];
+  diskManifest?: unknown;
+  filesystemBuffer?: SharedArrayBuffer | ArrayBuffer | null;
+  loadFile?: (path: string, url: string, executable: boolean) => LoadFileResult;
+  fork?: (snapshot: any, childStatus: SharedArrayBuffer,
+    notifyParent: SharedArrayBuffer) => number;
+};
+
+export class Exit {
+  status: number;
+  constructor(status: number) { this.status = status; }
+}
 class ExecRequest {
-  constructor(argv, env, imageId, bytes = null, precompiledBases = null) {
+  argv: string[];
+  env: Record<string, string>;
+  imageId: string;
+  bytes: Uint8Array | null;
+  precompiledBases: PrecompiledBase[] | null;
+  constructor(argv: string[], env: Record<string, string>, imageId: string,
+    bytes: Uint8Array | null = null, precompiledBases: PrecompiledBase[] | null = null) {
     this.argv = argv;
     this.env = env;
     this.imageId = imageId;
@@ -25,8 +81,9 @@ class ExecRequest {
 }
 
 /** `translate(pc, base)` must synchronously return wasm bytes. */
-export function createGuest(segments, translate, out, phdr = {}, argv = ['program'],
-  stdinBuffer = null, env = {}, applets = [], processHooks = {}) {
+export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = {},
+  argv: string[] = ['program'], stdinBuffer = null, env: Record<string, string> = {},
+  applets: string[] = [], processHooks: ProcessHooks = {}) {
   const memory = new WebAssembly.Memory({ initial: 1024 });
   const precompiledBases = new Map();
   const reservedBases = new Set();
@@ -75,12 +132,12 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   let imageEntry = 0n;
   let imageSegments = segments;
   let imagePhdr = phdr;
-  const makeProcess = (pid, parentPid) => ({
+  const makeProcess = (pid: number, parentPid: number): Process => ({
     pid, parentPid, processGroup: pid, imageId: '/busybox', pages: new Map(),
     precompiledBases: processHooks.precompiledBases ?? [],
     brk: 0x10000000n, mapped: 0x20000000n,
     signalMask: 0n, signalActions: new Map(), cwd: '/',
-    fds: new Map([
+    fds: new Map<number, FileDescriptor>([
       [0, { kind: 'stdin', offset: 0 }],
       [1, { kind: 'stdout', offset: 0 }],
       [2, { kind: 'stderr', offset: 0 }],
@@ -312,25 +369,31 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   };
 
   function filesystemSnapshotBytes() {
-    const nodes = [...filesystem.nodes].map(([path, node]) => [
-      path, {
-        ...node,
-        data: node.lazyURL ? null : node.data ? Array.from(node.data) : null,
-        loaded: node.lazyURL ? false : node.loaded,
-      },
-    ]);
+    const nodes = [...filesystem.nodes].map(([path, node]) => {
+      const entry = node as any;
+      return [
+        path, {
+          ...entry,
+          data: entry.lazyURL ? null : entry.data ? Array.from(entry.data) : null,
+          loaded: entry.lazyURL ? false : entry.loaded,
+        },
+      ];
+    });
     return new TextEncoder().encode(JSON.stringify({ nextInode: filesystem.nextInode, nodes }));
   }
 
   function restoreFilesystemSnapshot(bytes) {
     const snapshot = JSON.parse(new TextDecoder().decode(Uint8Array.from(bytes)));
-    const nodes = new Map(snapshot.nodes.map(([path, node]) => [
-      path, { ...node, data: node.data === null ? null : Uint8Array.from(node.data) },
-    ]));
+    const nodes = new Map<string, FilesystemNode>();
+    for (const [path, node] of snapshot.nodes as Array<[string, any]>) {
+      nodes.set(path, { ...node, data: node.data === null ? null : Uint8Array.from(node.data) });
+    }
     filesystem.restore({ nextInode: snapshot.nextInode, nodes });
     for (const description of current.fds.values()) {
-      if (description.kind === 'node' && filesystem.nodes.has(description.path))
-        description.node = filesystem.nodes.get(description.path);
+      if (description.kind === 'node' && filesystem.nodes.has(description.path)) {
+        const node = filesystem.nodes.get(description.path);
+        if (node) description.node = node;
+      }
     }
   }
 
@@ -654,7 +717,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       }
       if (command === 1) return 0n;
       if (command === 2 || command === 4) return 0n;
-      if (command === 3) return BigInt(description.flags ?? 0);
+      if (command === 3) return BigInt(description.kind === 'node' ? description.flags : 0);
       return -22n;
     }
     if (nr === 83n || nr === 258n) { // mkdir, mkdirat
@@ -683,7 +746,10 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
         return 0n;
       }
       return BigInt(filesystem.remove(path, current.cwd,
-        dirfd === -100 ? null : current.fds.get(dirfd)?.path));
+        dirfd === -100 ? null : (() => {
+          const descriptor = current.fds.get(dirfd);
+          return descriptor?.kind === 'node' ? descriptor.path : undefined;
+        })()));
     }
     if (nr === 235n || nr === 261n || nr === 280n) { // utimes, futimesat, utimensat
       const dirfd = nr === 235n ? -100 : signed32(a);

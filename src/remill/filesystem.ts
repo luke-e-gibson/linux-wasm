@@ -6,6 +6,84 @@ const DIRECTORIES = [
 ];
 export const MAX_LAZY_FILE_SIZE = 64 << 20;
 
+type Timestamps = {
+  atimeSec: number;
+  atimeNsec: number;
+  mtimeSec: number;
+  mtimeNsec: number;
+  ctimeSec: number;
+  ctimeNsec: number;
+};
+
+type DirectoryNode = Timestamps & {
+  ino: number;
+  type: 'directory';
+  mode: number;
+  data: null;
+};
+
+type FileNode = Timestamps & {
+  ino: number;
+  type: 'file';
+  mode: number;
+  data: Uint8Array | null;
+  lazyURL: string | null;
+  loaded: boolean;
+  precompiledBases?: Array<[string, number]>;
+};
+
+type DeviceNode = Timestamps & {
+  ino: number;
+  type: 'device';
+  device: 'null' | 'zero';
+  mode: number;
+  data: null;
+};
+
+type SymlinkNode = Timestamps & {
+  ino: number;
+  type: 'symlink';
+  target: string;
+  mode: number;
+  data: Uint8Array;
+};
+
+export type FilesystemNode = DirectoryNode | FileNode | DeviceNode | SymlinkNode;
+export type FilesystemSnapshot = {
+  nextInode: number;
+  nodes: Map<string, FilesystemNode>;
+};
+
+type DiskFileEntry = {
+  type: 'file';
+  mode: number;
+  contents: { type: 'fetch'; url: string };
+};
+
+type DiskManifest = {
+  type: 'overlay';
+  files: Record<string, DiskFileEntry>;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isDiskManifest(value: unknown): value is DiskManifest {
+  return isRecord(value) && value.type === 'overlay' && isRecord(value.files);
+}
+
+function isDiskFileEntry(value: unknown): value is DiskFileEntry {
+  if (!isRecord(value) || value.type !== 'file' ||
+      !Number.isInteger(value.mode) || (value.mode as number) < 0 ||
+      (value.mode as number) > 0o7777 || !isRecord(value.contents) ||
+      value.contents.type !== 'fetch' || typeof value.contents.url !== 'string')
+    return false;
+  const url = value.contents.url;
+  return url.startsWith('/') && !url.startsWith('//') &&
+    !url.includes('\\') && !url.includes('\0');
+}
+
 function currentTimestamps() {
   const now = Date.now();
   const seconds = Math.floor(now / 1000);
@@ -17,7 +95,7 @@ function currentTimestamps() {
   };
 }
 
-export function normalizePath(path, cwd = '/') {
+export function normalizePath(path: string, cwd = '/') {
   const parts = path.startsWith('/') ? [] : cwd.split('/').filter(Boolean);
   for (const part of path.split('/')) {
     if (!part || part === '.') continue;
@@ -28,9 +106,10 @@ export function normalizePath(path, cwd = '/') {
 }
 
 export class VirtualFilesystem {
-  constructor(applets = [], diskManifest = null) {
-    this.nodes = new Map();
-    this.nextInode = 1;
+  nodes = new Map<string, FilesystemNode>();
+  nextInode = 1;
+
+  constructor(applets: string[] = [], diskManifest: unknown = null) {
     this.addDirectory('/');
     for (const path of DIRECTORIES) this.addDirectory(path);
     this.addFile('/bin/busybox', new Uint8Array(), 0o755);
@@ -49,10 +128,9 @@ export class VirtualFilesystem {
     this.addManifestFiles(diskManifest);
   }
 
-  addManifestFiles(manifest) {
+  addManifestFiles(manifest: unknown) {
     if (manifest === null || manifest === undefined) return;
-    if (manifest.type !== 'overlay' || !manifest.files ||
-        typeof manifest.files !== 'object' || Array.isArray(manifest.files))
+    if (!isDiskManifest(manifest))
       throw new Error('disk manifest must be an overlay with a files object');
     for (const [relativePath, entry] of Object.entries(manifest.files)) {
       const parts = relativePath.split('/');
@@ -60,11 +138,7 @@ export class VirtualFilesystem {
           relativePath.includes('\0') ||
           parts.some((part) => !part || part === '.' || part === '..' || part.includes('\\')))
         throw new Error(`invalid disk manifest path: ${relativePath}`);
-      if (!entry || entry.type !== 'file' || !Number.isInteger(entry.mode) ||
-          entry.mode < 0 || entry.mode > 0o7777 ||
-          entry.contents?.type !== 'fetch' || typeof entry.contents.url !== 'string' ||
-          !entry.contents.url.startsWith('/') || entry.contents.url.startsWith('//') ||
-          entry.contents.url.includes('\\') || entry.contents.url.includes('\0'))
+      if (!isDiskFileEntry(entry))
         throw new Error(`invalid disk manifest file: ${relativePath}`);
       const path = `/${relativePath}`;
       if (this.nodes.get(path)?.type === 'directory')
@@ -82,16 +156,16 @@ export class VirtualFilesystem {
     }
   }
 
-  snapshot() {
+  snapshot(): FilesystemSnapshot {
     return { nextInode: this.nextInode, nodes: new Map(this.nodes) };
   }
 
-  restore(snapshot) {
+  restore(snapshot: FilesystemSnapshot) {
     this.nextInode = snapshot.nextInode;
     this.nodes = new Map(snapshot.nodes);
   }
 
-  addDirectory(path, mode = 0o755) {
+  addDirectory(path: string, mode = 0o755) {
     const normalized = normalizePath(path);
     this.nodes.set(normalized, {
       ino: this.nextInode++,
@@ -102,7 +176,7 @@ export class VirtualFilesystem {
     });
   }
 
-  addFile(path, contents, mode = 0o644) {
+  addFile(path: string, contents: string | Uint8Array, mode = 0o644) {
     const normalized = normalizePath(path);
     const data = typeof contents === 'string' ? new TextEncoder().encode(contents) : contents;
     this.nodes.set(normalized, {
@@ -116,7 +190,7 @@ export class VirtualFilesystem {
     });
   }
 
-  addLazyFile(path, url, mode = 0o644) {
+  addLazyFile(path: string, url: string, mode = 0o644) {
     const normalized = normalizePath(path);
     this.nodes.set(normalized, {
       ino: this.nextInode++,
@@ -129,7 +203,7 @@ export class VirtualFilesystem {
     });
   }
 
-  addDevice(path, device) {
+  addDevice(path: string, device: 'null' | 'zero') {
     const normalized = normalizePath(path);
     this.nodes.set(normalized, {
       ino: this.nextInode++,
@@ -141,7 +215,7 @@ export class VirtualFilesystem {
     });
   }
 
-  addSymlink(path, target) {
+  addSymlink(path: string, target: string) {
     const normalized = normalizePath(path);
     this.nodes.set(normalized, {
       ino: this.nextInode++,

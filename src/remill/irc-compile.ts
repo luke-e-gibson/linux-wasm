@@ -25,7 +25,8 @@ const OFFSET = Object.fromEntries(names.map((n, i) => [n, 2216 + 16 * i]));
 
 /** Run a compiled module once. Register values and addresses are BigInts;
  *  `memory` is a Map from guest address to byte and is updated in place. */
-export async function run(wasm, regs = {}, memory = new Map(), pc = 0x1000n) {
+export async function run(wasm, regs: Record<string, bigint> = {},
+  memory: Map<bigint, number> = new Map(), pc = 0x1000n) {
   const env = {
     read: (addr, size) => {
       let v = 0n;
@@ -40,7 +41,7 @@ export async function run(wasm, regs = {}, memory = new Map(), pc = 0x1000n) {
     },
   };
   const { instance } = await WebAssembly.instantiate(wasm, { env });
-  const x = instance.exports;
+  const x: any = instance.exports;
   const state = x.rt_state();
   let view = new DataView(x.memory.buffer);
   for (const [name, value] of Object.entries(regs))

@@ -7,9 +7,9 @@ const MAGIC = new Uint8Array([76, 87, 80, 67, 65, 67, 72, 69]);
 const HEADER_SIZE = 12;
 const MEMORY_PAGE_SIZE = 65536;
 
-function openDatabase() {
+function openDatabase(): Promise<IDBDatabase> {
   if (!globalThis.indexedDB) throw new Error('IndexedDB is unavailable');
-  return new Promise((resolve, reject) => {
+  return new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DATABASE, VERSION);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORE))
@@ -23,8 +23,9 @@ function openDatabase() {
   });
 }
 
-function transact(database, mode, operation) {
-  return new Promise((resolve, reject) => {
+function transact(database: IDBDatabase, mode: IDBTransactionMode,
+  operation: (store: IDBObjectStore) => IDBRequest): Promise<any> {
+  return new Promise<any>((resolve, reject) => {
     const transaction = database.transaction(STORE, mode);
     const request = operation(transaction.objectStore(STORE));
     let result;
@@ -131,8 +132,9 @@ async function readResponse(response, onProgress) {
   return bytes;
 }
 
-export async function loadPrecompiledBundle(spec, binaryHash, onProgress = () => {},
-  onWarning = () => {}, services = {}) {
+export async function loadPrecompiledBundle(spec: any, binaryHash: string,
+  onProgress: (loaded: number, total: number | null, done?: boolean) => void = () => {},
+  onWarning: (warning: string) => void = () => {}, services: any = {}) {
   if (spec === null || spec === undefined) return null;
   if (typeof spec.url !== 'string' || !spec.url ||
       typeof spec.hash !== 'string' || !/^[0-9a-f]{64}$/.test(spec.hash)) {

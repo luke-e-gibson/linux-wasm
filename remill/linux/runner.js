@@ -1,6 +1,9 @@
 import { lift } from './remill.js';
 import { compile } from './compile.js';
 import { loadElf } from './linux.js';
+import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.js';
+import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
+import { binaryFingerprint, functionCacheKey, openFunctionCache } from './function-cache.js';
 
 async function translate(code, pc, base) {
   // Lift from a window around pc. Calls that leave it become imports.
@@ -34,58 +37,254 @@ function symbols(v) {
 }
 
 /** Run an ELF, translating each function the first time it is called. */
-export function runElf(buf, out = console.log, argv = ['program']) {
+export function runElf(buf, out = console.log, argv = ['program'], attachInput = null,
+  env = {}, applets = [], disk = null) {
   if (!crossOriginIsolated) throw new Error('set the COOP and COEP headers in vite.config');
-  const { entry, code } = loadElf(buf);
-  const v = new DataView(buf);
-  const segments = [];
-  const names = symbols(v);
-  const phoff = v.getBigUint64(32, true);
-  let phdr = {}, count = 0, total = 0;
-  for (let i = 0; i < v.getUint16(56, true); i++) {
-    const p = Number(v.getBigUint64(32, true)) + i * v.getUint16(54, true);
-    if (v.getUint32(p, true) !== 1) continue;
-    // The program headers are mapped by the segment that starts at file offset 0.
-    if (v.getBigUint64(p + 8, true) === 0n)
-      phdr = { addr: v.getBigUint64(p + 16, true) + phoff, count: BigInt(v.getUint16(56, true)) };
-    segments.push({
-      addr: v.getBigUint64(p + 16, true),
-      bytes: new Uint8Array(buf, Number(v.getBigUint64(p + 8, true)),
-        Number(v.getBigUint64(p + 32, true))),
-    });
+  const image = loadElf(buf);
+  const { entry, code, segments, phdr } = image;
+  const images = new Map([['/busybox', {
+    code,
+    fingerprint: binaryFingerprint(buf),
+  }]]);
+  const lazyFiles = new Map();
+  for (const [path, file] of Object.entries(disk?.files ?? {})) {
+    if (typeof file?.contents?.url === 'string') lazyFiles.set(`/${path}`, file.contents.url);
   }
-  const ctrl = new Int32Array(new SharedArrayBuffer(8));
-  const shared = new Uint8Array(new SharedArrayBuffer(16 << 20));
-  const worker = new Worker(new URL('./guest-worker.js', import.meta.url), { type: 'module' });
+  let cacheReady;
+  const getCacheReady = () => {
+    if (!cacheReady) {
+      cacheReady = openFunctionCache()
+        .catch((error) => {
+          out(`Function cache unavailable: ${error.message}\n`);
+          return null;
+        });
+    }
+    return cacheReady;
+  };
+  const v = new DataView(buf);
+  const names = symbols(v);
+  let compiledCount = 0, cachedCount = 0, total = 0;
+  const loadedFiles = new Map();
+  const fileHeaderSize = 12;
+  const stdinBuffer = attachInput ? new SharedArrayBuffer(8 + INPUT_CAPACITY) : null;
+  const filesystemBuffer = new SharedArrayBuffer(8 + FILESYSTEM_BUFFER_CAPACITY);
   return new Promise((resolve, reject) => {
-    const done = (fn, value) => { worker.terminate(); fn(value); };
-    worker.onerror = (e) => done(reject, new Error(e.message));
-    worker.onmessage = async ({ data }) => {
-      if (data.type === 'out') out(data.text);
-      else if (data.type === 'exit') {
-        console.log(`Compiled ${count} functions in ${(total / 1000).toFixed(1)}s`);
-        done(resolve, data.status);
-      }
-      else if (data.type === 'error')  done(reject, new Error(data.message));
-      else {
-        try {
-          // The total isn't known up front: functions are found as they're called.
-          const label = `${names.get(data.pc) ?? 'function'} (0x${data.pc.toString(16)})`;
-          const started = performance.now();
-          const wasm = await translate(code, data.pc, data.base);
-          const ms = performance.now() - started;
-          total += ms;
-          console.log(`Compiled #${count++}: ${label} in ${ms.toFixed(0)}ms`);
-          shared.set(wasm);
-          ctrl[1] = wasm.length;
-          Atomics.store(ctrl, 0, 1);
-        } catch (e) {
-          console.error(e);
-          Atomics.store(ctrl, 0, 2);
-        }
-        Atomics.notify(ctrl, 0);
+    const workers = new Map();
+    const maxProcesses = 16;
+    let nextPid = 2;
+    let rootWorker;
+    let functionCache;
+    let cacheDisabled = false;
+    const disableCache = () => { cacheDisabled = true; };
+    let inputSubscription;
+    let rootSettled = false;
+    const cleanupWhenIdle = () => {
+      if (rootSettled && workers.size === 0) {
+        functionCache?.close();
+        window.removeEventListener('function-cache-cleared', disableCache);
       }
     };
-    worker.postMessage({ segments, entry, phdr, argv, ctrl, code: shared });
+    const finishRoot = (fn, value) => {
+      if (rootSettled) return;
+      rootSettled = true;
+      inputSubscription?.dispose();
+      fn(value);
+      cleanupWhenIdle();
+    };
+    const markProcessExited = (context, status) => {
+      if (context.processControl) {
+        const control = new Int32Array(context.processControl);
+        Atomics.store(control, 1, status);
+        Atomics.store(control, 0, 1);
+        Atomics.notify(control, 0);
+        if (context.parentSignal) {
+          const signal = new Int32Array(context.parentSignal);
+          Atomics.add(signal, 0, 1);
+          Atomics.notify(signal, 0);
+        }
+      }
+      workers.delete(context.worker);
+      context.worker.terminate();
+      cleanupWhenIdle();
+    };
+    const startWorker = ({ pid, snapshot = null, processControl = null, parentSignal = null }) => {
+      const ctrl = new Int32Array(new SharedArrayBuffer(8));
+      const shared = new Uint8Array(new SharedArrayBuffer(16 << 20));
+      const worker = new Worker(new URL('./guest-worker.js', import.meta.url), { type: 'module' });
+      const context = { worker, pid, ctrl, shared, processControl, parentSignal };
+      workers.set(worker, context);
+      if (pid === 1) rootWorker = worker;
+      worker.onerror = (event) => {
+        out(`Process ${pid} worker error: ${event.message}\n`);
+        markProcessExited(context, 127);
+        if (worker === rootWorker) finishRoot(reject, new Error(event.message));
+      };
+      worker.onmessage = async ({ data }) => {
+        if (data.type === 'out') {
+          out(data.text);
+          return;
+        }
+        if (data.type === 'load-file') {
+          const responseControl = new Int32Array(data.response, 0, 3);
+          let errno = 5;
+          try {
+            const allowedURL = lazyFiles.get(data.path);
+            if (!allowedURL || allowedURL !== data.url) {
+              errno = 2;
+              throw new Error(`unlisted disk file: ${data.path}`);
+            }
+            let bytes = loadedFiles.get(data.url);
+            if (!bytes) {
+              const response = await fetch(data.url);
+              if (!response.ok) {
+                errno = response.status === 404 ? 2 : 5;
+                throw new Error(`${data.url}: HTTP ${response.status}`);
+              }
+              bytes = new Uint8Array(await response.arrayBuffer());
+            }
+            if (bytes.length > MAX_LAZY_FILE_SIZE) {
+              errno = 27;
+              throw new Error(`${data.path} exceeds the ${MAX_LAZY_FILE_SIZE}-byte lazy-file limit`);
+            }
+            loadedFiles.set(data.url, bytes);
+            if (data.executable) {
+              try {
+                const executable = loadElf(bytes.buffer.slice(
+                  bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+                images.set(data.path, {
+                  code: executable.code,
+                  fingerprint: binaryFingerprint(bytes.buffer.slice(
+                    bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+                });
+              } catch (error) {
+                errno = 8;
+                throw new Error(`${data.path} cannot be executed: ${error.message}`);
+              }
+            }
+            new Uint8Array(data.response, fileHeaderSize).set(bytes);
+            Atomics.store(responseControl, 1, bytes.length);
+            Atomics.store(responseControl, 2, 0);
+            Atomics.store(responseControl, 0, 1);
+          } catch (error) {
+            out(`Unable to load ${data.path}: ${error.message}\n`);
+            Atomics.store(responseControl, 1, 0);
+            Atomics.store(responseControl, 2, errno);
+            Atomics.store(responseControl, 0, 2);
+          }
+          Atomics.notify(responseControl, 0);
+          return;
+        }
+        if (data.type === 'fork') {
+          const reply = new Int32Array(data.reply);
+          if (workers.size >= maxProcesses) {
+            Atomics.store(reply, 1, -11);
+          } else {
+            try {
+              const childPid = nextPid++;
+              data.snapshot.process.pid = childPid;
+              startWorker({
+                pid: childPid,
+                snapshot: data.snapshot,
+                processControl: data.childStatus,
+                parentSignal: data.notifyParent,
+              });
+              Atomics.store(reply, 1, childPid);
+            } catch (error) {
+              out(`Could not start child process: ${error.message}\n`);
+              Atomics.store(reply, 1, -11);
+            }
+          }
+          Atomics.store(reply, 0, 1);
+          Atomics.notify(reply, 0);
+          return;
+        }
+        if (data.type === 'exit') {
+          markProcessExited(context, data.status);
+          if (worker === rootWorker) {
+            console.log(`Compiled ${compiledCount} functions, reused ${cachedCount} cached functions in ${(total / 1000).toFixed(1)}s`);
+            finishRoot(resolve, data.status);
+          }
+          return;
+        }
+        if (data.type === 'error') {
+          markProcessExited(context, 127);
+          if (worker === rootWorker) finishRoot(reject, new Error(data.message));
+          else out(`Child process ${pid} failed: ${data.message}\n`);
+          return;
+        }
+        try {
+          // The total isn't known up front: functions are found as they're called.
+          const label = `${data.imageId === '/busybox'
+            ? names.get(data.pc) ?? 'function' : data.imageId} (0x${data.pc.toString(16)})`;
+          const targetImage = images.get(data.imageId);
+          if (!targetImage) throw new Error(`no loaded executable image ${data.imageId}`);
+          const imageFingerprint = await targetImage.fingerprint;
+          if (!functionCache && !cacheDisabled) {
+            const ready = await getCacheReady();
+            if (ready) functionCache = ready;
+            else cacheDisabled = true;
+          }
+          const key = functionCacheKey(imageFingerprint, data.pc, data.base);
+          let wasm = null;
+          if (functionCache && !cacheDisabled) {
+            try {
+              wasm = await functionCache.get(key);
+            } catch (error) {
+              cacheDisabled = true;
+              out(`Function cache read failed: ${error.message}\n`);
+            }
+          }
+          if (wasm) cachedCount++;
+          else {
+            const started = performance.now();
+            wasm = await translate(targetImage.code, data.pc, data.base);
+            total += performance.now() - started;
+            console.log(`Compiled ${compiledCount++}/${names.size}: ${label}`);
+            if (functionCache && !cacheDisabled) {
+              try {
+                await functionCache.put(key, wasm);
+              } catch (error) {
+                cacheDisabled = true;
+                out(`Function cache write failed: ${error.message}\n`);
+              }
+            }
+          }
+          context.shared.set(wasm);
+          context.ctrl[1] = wasm.length;
+          Atomics.store(context.ctrl, 0, 1);
+        } catch (e) {
+          console.error(e);
+          Atomics.store(context.ctrl, 0, 2);
+        }
+        Atomics.notify(context.ctrl, 0);
+      }
+      worker.postMessage({
+        segments, entry, phdr, argv, env, applets, ctrl, code: shared, stdinBuffer,
+        filesystemBuffer, snapshot, processControl, parentSignal, disk,
+      });
+      return worker;
+    };
+    window.addEventListener('function-cache-cleared', disableCache);
+    if (stdinBuffer) {
+      const index = new Int32Array(stdinBuffer, 0, 2);
+      const bytes = new Uint8Array(stdinBuffer, 8);
+      const encoder = new TextEncoder();
+      const writeInput = (text) => {
+        const input = encoder.encode(text.replace(/\r/g, '\n'));
+        const head = Atomics.load(index, 0) >>> 0;
+        const tail = Atomics.load(index, 1) >>> 0;
+        const used = (tail - head) >>> 0;
+        if (input.length > INPUT_CAPACITY - used) {
+          out('stdin input buffer is full\n');
+          return;
+        }
+        for (let i = 0; i < input.length; i++)
+          bytes[(tail + i) % INPUT_CAPACITY] = input[i];
+        Atomics.store(index, 1, (tail + input.length) | 0);
+        Atomics.notify(index, 1);
+      };
+      inputSubscription = attachInput(writeInput);
+    }
+    startWorker({ pid: 1 });
   });
 }

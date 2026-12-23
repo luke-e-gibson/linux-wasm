@@ -52,7 +52,8 @@ const files = {
     join(web, 'remill-lift-22.js'), join(web, 'remill-lift-22.wasm'),
     join(out, 'irc.js'), join(out, 'irc.wasm'),
     join(linux, 'remill.js'), join(linux, 'compile.js'), join(linux, 'linux.js'),
-    join(linux, 'guest.js'), join(linux, 'guest-worker.js'), join(linux, 'runner.js'),
+    join(linux, 'filesystem.js'), join(linux, 'function-cache.js'), join(linux, 'guest.js'),
+    join(linux, 'guest-worker.js'), join(linux, 'runner.js'),
   ],
   'public/remill': [
     join(remill, 'dist', 'share', 'remill', '22', 'semantics', 'amd64.bc'),

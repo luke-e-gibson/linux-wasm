@@ -1,17 +1,48 @@
 import { createGuest } from './guest.js';
+import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
 
-self.onmessage = ({ data: { segments, entry, phdr, argv, ctrl, code } }) => {
+self.onmessage = ({ data }) => {
+  const { segments, entry, phdr, argv, env, applets, ctrl, code, stdinBuffer,
+    snapshot, filesystemBuffer, disk } = data;
+  const fileHeaderSize = 12;
+  let fileResponse;
   // Ask the page to lift and compile, and sleep until it has.
-  const translate = (pc, base) => {
+  const translate = (pc, base, imageId) => {
     Atomics.store(ctrl, 0, 0);
-    self.postMessage({ type: 'translate', pc, base });
+    self.postMessage({ type: 'translate', pc, base, imageId });
     Atomics.wait(ctrl, 0, 0);
     if (ctrl[0] !== 1) throw new Error(`translation failed at 0x${pc.toString(16)}`);
     return code.slice(0, ctrl[1]);
   };
   const out = (text) => self.postMessage({ type: 'out', text });
+  const loadFile = (path, url, executable) => {
+    if (!fileResponse)
+      fileResponse = new SharedArrayBuffer(fileHeaderSize + MAX_LAZY_FILE_SIZE);
+    const response = fileResponse;
+    const responseControl = new Int32Array(response, 0, 3);
+    Atomics.store(responseControl, 0, 0);
+    self.postMessage({ type: 'load-file', path, url, executable, response });
+    Atomics.wait(responseControl, 0, 0);
+    if (Atomics.load(responseControl, 0) !== 1) {
+      fileResponse = null;
+      return { error: Atomics.load(responseControl, 2) || 5 };
+    }
+    const length = Atomics.load(responseControl, 1);
+    const bytes = new Uint8Array(response, fileHeaderSize, length).slice();
+    fileResponse = null;
+    return { bytes };
+  };
+  const fork = (childSnapshot, childStatus, notifyParent) => {
+    const reply = new SharedArrayBuffer(8);
+    const response = new Int32Array(reply);
+    self.postMessage({ type: 'fork', snapshot: childSnapshot, childStatus,
+      notifyParent, reply });
+    Atomics.wait(response, 0, 0);
+    return Atomics.load(response, 1);
+  };
   try {
-    const status = createGuest(segments, translate, out, phdr, argv).run(entry);
+    const status = createGuest(segments, translate, out, phdr, argv, stdinBuffer, env,
+      applets, { fork, filesystemBuffer, loadFile, diskManifest: disk }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });
   } catch (e) {
     self.postMessage({ type: 'error', message: String(e.message ?? e) });

@@ -1,24 +1,63 @@
 // The runtime: guest memory, Remill intrinsics, syscalls and the dispatcher.
+import { VirtualFilesystem } from './filesystem.js';
+import { loadElf } from './linux.js';
+
 const STATE = 1024; // where remill's State struct lives in wasm memory
 const SLOT = 65536; // memory given to each translated module
+const STATE_SIZE = 4096;
+export const INPUT_CAPACITY = 1 << 20;
+export const FILESYSTEM_BUFFER_CAPACITY = 16 << 20;
+const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 59n, 80n, 81n, 82n,
+  83n, 84n, 87n, 89n, 217n, 257n, 258n, 262n, 263n, 267n, 269n]);
 const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
   r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
 
 export class Exit { constructor(status) { this.status = status; } }
+class ExecRequest {
+  constructor(argv, env, imageId, bytes = null) {
+    this.argv = argv;
+    this.env = env;
+    this.imageId = imageId;
+    this.bytes = bytes;
+  }
+}
 
 /** `translate(pc, base)` must synchronously return wasm bytes. */
-export function createGuest(segments, translate, out, phdr = {}, argv = ['program']) {
+export function createGuest(segments, translate, out, phdr = {}, argv = ['program'],
+  stdinBuffer = null, env = {}, applets = [], processHooks = {}) {
   const memory = new WebAssembly.Memory({ initial: 1024 });
-  const pages = new Map();
+  const filesystem = new VirtualFilesystem(applets, processHooks.diskManifest);
+  const filesystemBuffer = processHooks.filesystemBuffer;
+  const filesystemControl = filesystemBuffer ? new Int32Array(filesystemBuffer, 0, 2) : null;
+  const filesystemBytes = filesystemBuffer
+    ? new Uint8Array(filesystemBuffer, 8) : null;
+  const lazyFileData = new Map();
   const funcs = new Map(); // guest address -> compiled function
+  const stdinIndex = stdinBuffer ? new Int32Array(stdinBuffer, 0, 2) : null;
+  const stdinBytes = stdinBuffer ? new Uint8Array(stdinBuffer, 8) : null;
   let slot = 1;
-  // Guest heap. Pages are created zeroed on first touch.
-  let brk = 0x10000000n, mapped = 0x20000000n;
+  let initialImageEntry = 0n;
+  let imageEntry = 0n;
+  let imageSegments = segments;
+  let imagePhdr = phdr;
+  const makeProcess = (pid, parentPid) => ({
+    pid, parentPid, imageId: '/busybox', pages: new Map(),
+    brk: 0x10000000n, mapped: 0x20000000n,
+    signalMask: 0n, signalActions: new Map(), cwd: '/',
+    fds: new Map([
+      [0, { kind: 'stdin', offset: 0 }],
+      [1, { kind: 'stdout', offset: 0 }],
+      [2, { kind: 'stderr', offset: 0 }],
+    ]),
+    children: new Map(), childSignal: new SharedArrayBuffer(4),
+    exited: false, exitStatus: 0, umask: 0o022,
+  });
+  let current = makeProcess(1, 0);
 
   const page = (a) => {
     const key = a >> 12n;
-    let p = pages.get(key);
-    if (!p) pages.set(key, (p = new Uint8Array(4096)));
+    let p = current.pages.get(key);
+    if (!p) current.pages.set(key, (p = new Uint8Array(4096)));
     return p;
   };
   const byte = (a) => page(a)[Number(a & 4095n)];
@@ -40,29 +79,505 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   const state = () => new DataView(memory.buffer, STATE);
   const get = (r) => state().getBigUint64(R[r], true);
   const set = (r, v) => state().setBigUint64(R[r], BigInt.asUintN(64, v), true);
-
-  function syscall() {
-    const nr = get('rax'), a = get('rdi'), b = get('rsi'), c = get('rdx');
-    if (nr === 1n && (a === 1n || a === 2n)) { // write
-      const bytes = Uint8Array.from({ length: Number(c) }, (_, i) => byte(b + BigInt(i)));
-      out(new TextDecoder().decode(bytes));
-      return c;
+  const signed32 = (v) => Number(BigInt.asIntN(32, v));
+  const readCString = (address, max = 4096) => {
+    const bytes = [];
+    for (let i = 0; i < max; i++) {
+      const value = byte(address + BigInt(i));
+      if (value === 0) return new TextDecoder().decode(new Uint8Array(bytes));
+      bytes.push(value);
     }
-    if (nr === 20n && (a === 1n || a === 2n)) { // writev
+    return null;
+  };
+  const readStringVector = (address, maxItems = 4096) => {
+    const strings = [];
+    for (let i = 0; i < maxItems; i++) {
+      const pointer = load(address + BigInt(i * 8), 8);
+      if (pointer === 0n) return strings;
+      const string = readCString(pointer);
+      if (string === null) return null;
+      strings.push(string);
+    }
+    return null;
+  };
+  const writeBytes = (address, bytes, length = bytes.length) => {
+    for (let i = 0; i < length; i++) store(address + BigInt(i), 1, BigInt(bytes[i]));
+  };
+  const pathAt = (path, dirfd = -100, followFinal = true) => {
+    let base = current.cwd;
+    if (!path.startsWith('/') && dirfd !== -100) {
+      const descriptor = current.fds.get(dirfd);
+      if (!descriptor || descriptor.kind !== 'node' || descriptor.node.type !== 'directory')
+        return { error: -9 };
+      base = descriptor.path;
+    }
+    const resolved = filesystem.getPath(path, current.cwd, base, followFinal);
+    if (resolved === null) return { error: -2 };
+    return { path: resolved, node: filesystem.nodes.get(resolved) };
+  };
+  const statBuffer = (address, node) => {
+    for (let offset = 0; offset < 144; offset += 8) store(address + BigInt(offset), 8, 0n);
+    store(address, 8, 1n);
+    store(address + 8n, 8, BigInt(node.ino));
+    store(address + 16n, 8, node.type === 'directory' ? 2n : 1n);
+    store(address + 24n, 4, BigInt(node.mode));
+    store(address + 28n, 4, 0n);
+    store(address + 32n, 4, 0n);
+    const size = node.type === 'directory' ? 4096n : BigInt(node.data?.length ?? 0);
+    store(address + 48n, 8, size);
+    store(address + 56n, 8, 4096n);
+    store(address + 64n, 8, (size + 511n) / 512n);
+  };
+  const allocateFd = () => {
+    let fd = 3;
+    while (current.fds.has(fd)) fd++;
+    return fd;
+  };
+  const readFileDescription = (description, length) => {
+    if (description.node.type === 'directory') return { error: -21 };
+    if (description.node.type === 'device') {
+      if (description.node.device === 'null') return { bytes: new Uint8Array() };
+      return { bytes: new Uint8Array(length) };
+    }
+    const end = Math.min(description.node.data.length, description.offset + length);
+    const bytes = description.node.data.slice(description.offset, end);
+    description.offset = end;
+    return { bytes };
+  };
+  const writeFileDescription = (description, bytes) => {
+    if (description.node.type === 'device') return { length: bytes.length };
+    if (description.node.type !== 'file') return { error: -21 };
+    const offset = (description.flags & 0x400) ? description.node.data.length : description.offset;
+    const end = offset + bytes.length;
+    const data = new Uint8Array(Math.max(description.node.data.length, end));
+    data.set(description.node.data);
+    data.set(bytes, offset);
+    description.node.data = data;
+    description.node.loaded = true;
+    description.node.lazyURL = null;
+    description.offset = end;
+    return { length: bytes.length };
+  };
+  const loadLazyFile = (path, node, executable = false) => {
+    if (!node.lazyURL) return node.loaded ? { bytes: node.data } : { error: -2 };
+    const cached = lazyFileData.get(node.lazyURL);
+    if (cached && !node.loaded) {
+      node.data = cached;
+      node.loaded = true;
+    }
+    if (node.loaded && !executable) return { bytes: node.data };
+    if (!processHooks.loadFile) return { error: -38 };
+    const result = processHooks.loadFile(path, node.lazyURL, executable);
+    if (result.error !== undefined) return { error: -result.error };
+    if (!(result.bytes instanceof Uint8Array)) throw new Error(`invalid file response for ${path}`);
+    lazyFileData.set(node.lazyURL, result.bytes);
+    if (!node.loaded) {
+      node.data = result.bytes;
+      node.loaded = true;
+    }
+    return { bytes: node.data };
+  };
+
+  function filesystemSnapshotBytes() {
+    const nodes = [...filesystem.nodes].map(([path, node]) => [
+      path, {
+        ...node,
+        data: node.lazyURL ? null : node.data ? Array.from(node.data) : null,
+        loaded: node.lazyURL ? false : node.loaded,
+      },
+    ]);
+    return new TextEncoder().encode(JSON.stringify({ nextInode: filesystem.nextInode, nodes }));
+  }
+
+  function restoreFilesystemSnapshot(bytes) {
+    const snapshot = JSON.parse(new TextDecoder().decode(Uint8Array.from(bytes)));
+    const nodes = new Map(snapshot.nodes.map(([path, node]) => [
+      path, { ...node, data: node.data === null ? null : Uint8Array.from(node.data) },
+    ]));
+    filesystem.restore({ nextInode: snapshot.nextInode, nodes });
+    for (const description of current.fds.values()) {
+      if (description.kind === 'node' && filesystem.nodes.has(description.path))
+        description.node = filesystem.nodes.get(description.path);
+    }
+  }
+
+  function withSharedFilesystem(operation) {
+    while (Atomics.compareExchange(filesystemControl, 0, 0, 1) !== 0)
+      Atomics.wait(filesystemControl, 0, 1);
+    try {
+      let length = Atomics.load(filesystemControl, 1);
+      if (length) restoreFilesystemSnapshot(filesystemBytes.subarray(0, length));
+      else {
+        const previous = filesystemSnapshotBytes();
+        if (previous.length > filesystemBytes.length) return -28n;
+        filesystemBytes.set(previous);
+        Atomics.store(filesystemControl, 1, previous.length);
+        length = previous.length;
+      }
+      const result = operation();
+      const updated = filesystemSnapshotBytes();
+      if (updated.length > filesystemBytes.length) {
+        restoreFilesystemSnapshot(filesystemBytes.subarray(0, length));
+        return -28n;
+      }
+      filesystemBytes.set(updated);
+      Atomics.store(filesystemControl, 1, updated.length);
+      return result;
+    } finally {
+      Atomics.store(filesystemControl, 0, 0);
+      Atomics.notify(filesystemControl, 0);
+    }
+  }
+
+  function syscall(instructionPc) {
+    const nr = get('rax');
+    const descriptor = current.fds.get(signed32(get('rdi')));
+    const filesystemAccess = FILESYSTEM_SYSCALLS.has(nr) ||
+      ([0n, 1n, 20n].includes(nr) && descriptor?.kind === 'node');
+    if (filesystemControl && filesystemAccess)
+      return withSharedFilesystem(() => syscallUnlocked(instructionPc));
+    return syscallUnlocked(instructionPc);
+  }
+
+  function syscallUnlocked(instructionPc) {
+    const nr = get('rax'), a = get('rdi'), b = get('rsi'), c = get('rdx');
+    if (nr === 2n || nr === 257n) { // open, openat
+      const dirfd = nr === 2n ? -100 : signed32(a);
+      const pathPointer = nr === 2n ? a : b;
+      const flags = Number(BigInt.asUintN(32, nr === 2n ? b : c));
+      const mode = Number(BigInt.asUintN(32, nr === 2n ? c : get('r10')));
+      const path = readCString(pathPointer);
+      if (path === null) return -36n;
+      const result = pathAt(path, dirfd, !(flags & 0x20000));
+      let node = result.node;
+      let resolvedPath = result.path;
+      if (!node && flags & 0x40) {
+        resolvedPath = filesystem.resolve(path, current.cwd,
+          path.startsWith('/') ? null : current.fds.get(dirfd)?.path);
+        if (resolvedPath === null) return -2n;
+        const parent = resolvedPath.slice(0, resolvedPath.lastIndexOf('/')) || '/';
+        if (filesystem.nodes.get(parent)?.type !== 'directory') return -2n;
+        filesystem.addFile(resolvedPath, new Uint8Array(), mode & ~current.umask);
+        node = filesystem.nodes.get(resolvedPath);
+      }
+      if (!node) return BigInt(result.error ?? -2);
+      if ((flags & 0x10000) && node.type !== 'directory') return -20n;
+      if ((flags & 3) !== 0 && node.type === 'directory') return -21n;
+      if (flags & 0x200) {
+        if (node.type !== 'file') return -21n;
+        node.data = new Uint8Array();
+        node.loaded = true;
+        node.lazyURL = null;
+      }
+      const fd = allocateFd();
+      current.fds.set(fd, {
+        kind: 'node', node, path: resolvedPath, flags,
+        offset: flags & 0x400 ? node.data?.length ?? 0 : 0,
+        dirIndex: 0,
+      });
+      return BigInt(fd);
+    }
+    if (nr === 3n) { // close
+      const fd = signed32(a);
+      return current.fds.delete(fd) ? 0n : -9n;
+    }
+    if (nr === 0n) { // read
+      const fd = signed32(a), description = current.fds.get(fd);
+      if (!description) return -9n;
+      if (c === 0n) return 0n;
+      const length = Number(c > 0x100000n ? 0x100000n : c);
+      if (description.kind === 'stdin') {
+        if (!stdinIndex) return 0n;
+        let head = Atomics.load(stdinIndex, 0) >>> 0;
+        let tail = Atomics.load(stdinIndex, 1) >>> 0;
+        while (head === tail) {
+          Atomics.wait(stdinIndex, 1, tail | 0);
+          head = Atomics.load(stdinIndex, 0) >>> 0;
+          tail = Atomics.load(stdinIndex, 1) >>> 0;
+        }
+        const available = (tail - head) >>> 0;
+        const count = Math.min(length, available);
+        for (let i = 0; i < count; i++)
+          store(b + BigInt(i), 1, BigInt(stdinBytes[(head + i) % INPUT_CAPACITY]));
+        Atomics.store(stdinIndex, 0, (head + count) | 0);
+        Atomics.notify(stdinIndex, 0);
+        return BigInt(count);
+      }
+      if (description.kind !== 'node') return -9n;
+      if (description.node.type === 'file' && !description.node.loaded) {
+        const loaded = loadLazyFile(description.path, description.node);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+      }
+      const result = readFileDescription(description, length);
+      if (result.error !== undefined) return BigInt(result.error);
+      writeBytes(b, result.bytes);
+      return BigInt(result.bytes.length);
+    }
+    if (nr === 1n) { // write
+      const fd = signed32(a), description = current.fds.get(fd);
+      if (!description) return -9n;
+      const length = Number(c > 0x100000n ? 0x100000n : c);
+      const bytes = Uint8Array.from({ length }, (_, i) => byte(b + BigInt(i)));
+      if (description.kind === 'stdout' || description.kind === 'stderr') {
+        out(new TextDecoder().decode(bytes));
+        return BigInt(length);
+      }
+      if (description.kind !== 'node') return -9n;
+      if (description.node.type === 'file' && !description.node.loaded) {
+        const loaded = loadLazyFile(description.path, description.node);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+      }
+      const result = writeFileDescription(description, bytes);
+      return BigInt(result.error ?? result.length);
+    }
+    if (nr === 20n) { // writev
+      const fd = signed32(a), description = current.fds.get(fd);
+      if (!description) return -9n;
       const parts = [];
       for (let i = 0n; i < c; i++) {
-        const addr = load(b + 16n * i, 8), len = load(b + 16n * i + 8n, 8);
-        for (let j = 0n; j < len; j++) parts.push(byte(addr + j));
+        const address = load(b + 16n * i, 8), length = load(b + 16n * i + 8n, 8);
+        for (let j = 0n; j < length; j++) parts.push(byte(address + j));
       }
-      out(new TextDecoder().decode(new Uint8Array(parts)));
-      return BigInt(parts.length);
+      const bytes = new Uint8Array(parts);
+      if (description.kind === 'stdout' || description.kind === 'stderr') {
+        out(new TextDecoder().decode(bytes));
+        return BigInt(bytes.length);
+      }
+      if (description.kind !== 'node') return -9n;
+      if (description.node.type === 'file' && !description.node.loaded) {
+        const loaded = loadLazyFile(description.path, description.node);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+      }
+      const result = writeFileDescription(description, bytes);
+      return BigInt(result.error ?? result.length);
+    }
+    if (nr === 217n) { // getdents64
+      const description = current.fds.get(signed32(a));
+      if (!description || description.kind !== 'node') return -9n;
+      if (description.node.type !== 'directory') return -20n;
+      const children = filesystem.children(description.path);
+      const entries = [
+        { name: '.', node: description.node },
+        { name: '..', node: filesystem.get(description.path.slice(0, description.path.lastIndexOf('/')) || '/') },
+        ...children,
+      ];
+      let written = 0;
+      while (description.dirIndex < entries.length) {
+        const entry = entries[description.dirIndex];
+        const name = new TextEncoder().encode(entry.name);
+        const recordLength = (19 + name.length + 1 + 7) & ~7;
+        if (written + recordLength > Number(c)) {
+          if (written === 0) return -22n;
+          break;
+        }
+        const at = b + BigInt(written);
+        store(at, 8, BigInt(entry.node?.ino ?? 1));
+        store(at + 8n, 8, BigInt(description.dirIndex + 1));
+        store(at + 16n, 2, BigInt(recordLength));
+        const type = entry.node?.type === 'directory' ? 4
+          : entry.node?.type === 'symlink' ? 10
+            : entry.node?.type === 'device' ? 2 : 8;
+        store(at + 18n, 1, BigInt(type));
+        writeBytes(at + 19n, name);
+        store(at + 19n + BigInt(name.length), 1, 0n);
+        written += recordLength;
+        description.dirIndex++;
+      }
+      return BigInt(written);
+    }
+    if (nr === 8n) { // lseek
+      const description = current.fds.get(signed32(a));
+      if (!description || description.kind !== 'node') return -9n;
+      const offset = BigInt.asIntN(64, b);
+      if (description.node.type === 'directory') {
+        if (c === 0n && offset === 0n) description.dirIndex = 0;
+        else return -22n;
+        return 0n;
+      }
+      const next = c === 0n ? offset : c === 1n
+        ? BigInt(description.offset) + offset : c === 2n
+          ? BigInt(description.node.data?.length ?? 0) + offset : -1n;
+      if (next < 0n) return -22n;
+      description.offset = Number(next);
+      return next;
+    }
+    if (nr === 4n || nr === 6n) { // stat, lstat
+      const path = readCString(a);
+      if (path === null) return -36n;
+      const result = pathAt(path, -100, nr === 4n);
+      if (!result.node) return BigInt(result.error ?? -2);
+      statBuffer(b, result.node);
+      return 0n;
+    }
+    if (nr === 5n) { // fstat
+      const description = current.fds.get(signed32(a));
+      if (!description) return -9n;
+      const node = description.kind === 'node' ? description.node : {
+        ino: Number(a) + 1,
+        type: 'device',
+        mode: 0o20666,
+        data: null,
+      };
+      statBuffer(b, node);
+      return 0n;
+    }
+    if (nr === 262n) { // newfstatat
+      const dirfd = signed32(a), path = readCString(b);
+      if (path === null) return -36n;
+      const result = pathAt(path, dirfd, !(get('r10') & 0x100n));
+      if (!result.node) return BigInt(result.error ?? -2);
+      statBuffer(c, result.node);
+      return 0n;
+    }
+    if (nr === 21n || nr === 269n) { // access, faccessat
+      const dirfd = nr === 21n ? -100 : signed32(a);
+      const path = readCString(nr === 21n ? a : b);
+      if (path === null) return -36n;
+      const result = pathAt(path, dirfd);
+      return result.node ? 0n : BigInt(result.error ?? -2);
+    }
+    if (nr === 89n || nr === 267n) { // readlink, readlinkat
+      const dirfd = nr === 89n ? -100 : signed32(a);
+      const path = readCString(nr === 89n ? a : b);
+      const output = nr === 89n ? b : c;
+      const length = nr === 89n ? c : get('r10');
+      if (path === null) return -36n;
+      const result = pathAt(path, dirfd, false);
+      if (!result.node) return BigInt(result.error ?? -2);
+      if (result.node.type !== 'symlink') return -22n;
+      const target = new TextEncoder().encode(result.node.target);
+      const count = Math.min(target.length, Number(length));
+      writeBytes(output, target, count);
+      return BigInt(count);
+    }
+    if (nr === 32n || nr === 33n || nr === 292n) { // dup, dup2, dup3
+      const oldfd = signed32(a), description = current.fds.get(oldfd);
+      if (!description) return -9n;
+      if (nr === 32n) {
+        const fd = allocateFd();
+        current.fds.set(fd, description);
+        return BigInt(fd);
+      }
+      const newfd = signed32(b);
+      if (newfd < 0 || (nr === 292n && oldfd === newfd)) return -22n;
+      if (oldfd === newfd) return BigInt(newfd);
+      current.fds.set(newfd, description);
+      return BigInt(newfd);
+    }
+    if (nr === 72n) { // fcntl
+      const fd = signed32(a), command = signed32(b);
+      const description = current.fds.get(fd);
+      if (!description) return -9n;
+      if (command === 0 || command === 1030) {
+        const minimum = Math.max(0, signed32(c));
+        let nextfd = minimum;
+        while (current.fds.has(nextfd)) nextfd++;
+        current.fds.set(nextfd, description);
+        return BigInt(nextfd);
+      }
+      if (command === 1) return 0n;
+      if (command === 2 || command === 4) return 0n;
+      if (command === 3) return BigInt(description.flags ?? 0);
+      return -22n;
+    }
+    if (nr === 83n || nr === 258n) { // mkdir, mkdirat
+      const dirfd = nr === 83n ? -100 : signed32(a);
+      const path = readCString(nr === 83n ? a : b);
+      const mode = Number(BigInt.asUintN(32, nr === 83n ? b : c)) & ~current.umask;
+      if (path === null) return -36n;
+      let base = current.cwd;
+      if (!path.startsWith('/') && dirfd !== -100) {
+        const descriptor = current.fds.get(dirfd);
+        if (!descriptor || descriptor.kind !== 'node' || descriptor.node.type !== 'directory') return -9n;
+        base = descriptor.path;
+      }
+      return BigInt(filesystem.makeDirectory(path, base, mode));
+    }
+    if (nr === 87n || nr === 263n || nr === 84n) { // unlink, unlinkat, rmdir
+      const dirfd = nr === 87n || nr === 84n ? -100 : signed32(a);
+      const path = readCString(nr === 87n || nr === 84n ? a : b);
+      if (path === null) return -36n;
+      const result = pathAt(path, dirfd, false);
+      if (!result.node) return BigInt(result.error ?? -2);
+      if (nr === 84n || (nr === 263n && (get('r10') & 0x200n))) {
+        if (result.node.type !== 'directory') return -20n;
+        if (filesystem.children(result.path).length) return -39n;
+        filesystem.nodes.delete(result.path);
+        return 0n;
+      }
+      return BigInt(filesystem.remove(path, current.cwd,
+        dirfd === -100 ? null : current.fds.get(dirfd)?.path));
+    }
+    if (nr === 82n) { // rename
+      const oldPath = readCString(a), newPath = readCString(b);
+      if (oldPath === null || newPath === null) return -36n;
+      return BigInt(filesystem.rename(oldPath, newPath, current.cwd));
+    }
+    if (nr === 80n) { // chdir
+      const path = readCString(a);
+      if (path === null) return -36n;
+      const result = pathAt(path);
+      if (!result.node) return BigInt(result.error ?? -2);
+      if (result.node.type !== 'directory') return -20n;
+      current.cwd = result.path;
+      return 0n;
+    }
+    if (nr === 81n) { // fchdir
+      const descriptor = current.fds.get(signed32(a));
+      if (!descriptor || descriptor.kind !== 'node') return -9n;
+      if (descriptor.node.type !== 'directory') return -20n;
+      current.cwd = descriptor.path;
+      return 0n;
+    }
+    if (nr === 13n) { // rt_sigaction
+      const size = get('r10');
+      if (a === 0n || a > 64n || a === 9n || a === 19n || size !== 8n)
+        return -22n; // -EINVAL
+
+      const oldAction = current.signalActions.get(a) ?? [0n, 0n, 0n, 0n];
+      if (c !== 0n) {
+        oldAction.forEach((value, i) => store(c + 8n * BigInt(i), 8, value));
+      }
+      if (b !== 0n) {
+        const action = [0n, 8n, 16n, 24n].map((offset) => load(b + offset, 8));
+        action[3] &= ~((1n << 8n) | (1n << 18n));
+        current.signalActions.set(a, action);
+      }
+      return 0n;
+    }
+    if (nr === 14n) { // rt_sigprocmask
+      const size = get('r10');
+      if (size !== 8n) return -22n; // -EINVAL
+      if (c !== 0n) store(c, 8, current.signalMask);
+      if (b === 0n) return 0n;
+
+      const mask = load(b, 8);
+      const unmaskable = (1n << 8n) | (1n << 18n);
+      if (a === 0n) current.signalMask |= mask;
+      else if (a === 1n) current.signalMask &= ~mask;
+      else if (a === 2n) current.signalMask = mask;
+      else return -22n; // -EINVAL
+      current.signalMask &= ~unmaskable;
+      return 0n;
     }
     if (nr === 60n || nr === 231n) throw new Exit(Number(a & 255n));
-    if (nr === 12n) return (brk = a > 0x10000000n ? a : brk); // brk
+    if (nr === 39n) return BigInt(current.pid); // getpid
+    if (nr === 111n || nr === 121n) return BigInt(current.pid);
+    if (nr === 186n) return BigInt(current.pid); // gettid
+    if (nr === 79n) { // getcwd
+      const path = new TextEncoder().encode(`${current.cwd}\0`);
+      if (b < BigInt(path.length)) return -34n; // -ERANGE
+      writeBytes(a, path);
+      return BigInt(path.length);
+    }
+    if (nr === 102n || nr === 104n || nr === 107n || nr === 108n) return 0n;
+    if (nr === 105n || nr === 106n) return a === 0n ? 0n : -1n;
+    if (nr === 110n) return BigInt(current.parentPid); // getppid
+    if (nr === 12n) return (current.brk = a > 0x10000000n ? a : current.brk); // brk
     if (nr === 9n) { // mmap: anonymous memory only, never reused
       if (!(get('r10') & 0x20n) || get('r10') & 0x10n) return -38n;
-      const addr = mapped;
-      mapped += (b + 4095n) & ~4095n;
+      const addr = current.mapped;
+      current.mapped += (b + 4095n) & ~4095n;
       return addr;
     }
     if (nr === 10n || nr === 11n) return 0n; // mprotect, munmap
@@ -72,16 +587,234 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       else return -22n; // -EINVAL
       return 0n;
     }
-    if (nr === 218n) return 1n; // set_tid_address: our only thread id
+    if (nr === 157n) { // prctl
+      if (a === 15n) return 0n; // PR_SET_NAME
+      if (a === 16n) { // PR_GET_NAME
+        const name = new TextEncoder().encode(current.argv?.[0] ?? argv[0] ?? 'busybox');
+        for (let i = 0; i < 16; i++)
+          store(b + BigInt(i), 1, BigInt(name[i] ?? 0));
+        return 0n;
+      }
+      return -22n; // -EINVAL for unsupported options
+    }
+    if (nr === 218n) return BigInt(current.pid); // set_tid_address
     if (nr === 16n) return -25n; // ioctl: -ENOTTY, stdout isn't a terminal
-    
-    //TEMP
-    if (nr === 63n) return 0n; // uname: pretend to be Linux
-    if (nr === 99n) return 0n; // getpid: pretend to be pid 0
-    if (nr === 33n) return 0n; // access: pretend everything is accessible
-    
+    if (nr === 63n) { // uname
+      const fields = ['Linux', 'linux-wasm', '6.1.0', '#1 SMP', 'x86_64', '(none)'];
+      fields.forEach((field, index) => {
+        const bytes = new TextEncoder().encode(field);
+        const address = a + BigInt(index * 65);
+        for (let i = 0; i < 65; i++)
+          store(address + BigInt(i), 1, BigInt(bytes[i] ?? 0));
+      });
+      return 0n;
+    }
+    if (nr === 99n) { // sysinfo
+      for (let offset = 0; offset < 112; offset += 8) store(a + BigInt(offset), 8, 0n);
+      store(a, 8, BigInt(Math.floor(performance.now() / 1000)));
+      store(a + 32n, 8, 512n * 1024n * 1024n);
+      store(a + 40n, 8, 256n * 1024n * 1024n);
+      store(a + 80n, 2, BigInt(current.children.size + 1));
+      store(a + 104n, 4, 1n);
+      return 0n;
+    }
+    if (nr === 35n) { // nanosleep
+      const seconds = BigInt.asIntN(64, load(a, 8));
+      const nanoseconds = BigInt.asIntN(64, load(a + 8n, 8));
+      if (seconds < 0n || nanoseconds < 0n || nanoseconds >= 1000000000n) return -22n;
+      const timeout = Number(seconds) * 1000 + Number(nanoseconds) / 1000000;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, timeout);
+      return 0n;
+    }
+    if (nr === 130n) { // rt_sigsuspend: child exit is the supported wake signal
+      if (b !== 8n) return -22n;
+      const hasExitedChild = () => [...current.children.values()]
+        .some((control) => Atomics.load(new Int32Array(control), 0) === 1);
+      if (hasExitedChild()) return -4n; // -EINTR
+      const signal = new Int32Array(current.childSignal);
+      const observed = Atomics.load(signal, 0);
+      if (!hasExitedChild()) {
+        Atomics.wait(signal, 0, observed);
+      }
+      return -4n;
+    }
+    if (nr === 56n) {
+      const flags = Number(BigInt.asUintN(32, a));
+      if ((flags & ~0xff) !== 0 || (flags !== 0 && flags !== 17)) return -38n;
+      return fork(instructionPc, b);
+    }
+    if (nr === 57n) return fork(instructionPc);
+    if (nr === 61n) return wait4(a, b, c);
+    if (nr === 59n) { // execve of a BusyBox applet symlink
+      const path = readCString(a);
+      if (path === null) return -36n;
+      const executable = pathAt(path);
+      if (!executable.node) return BigInt(executable.error ?? -2);
+      if (executable.node.type !== 'file' || !(executable.node.mode & 0o111)) return -13n;
+      const nextArgv = readStringVector(b);
+      const nextEnvironment = readStringVector(c);
+      if (!nextArgv || !nextEnvironment) return -14n;
+      const imageId = executable.path === '/bin/busybox' ? '/busybox' : executable.path;
+      let bytes = null;
+      if (imageId !== '/busybox') {
+        if (!executable.node.lazyURL) return -8n; // -ENOEXEC
+        const loaded = loadLazyFile(executable.path, executable.node, true);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+        bytes = loaded.bytes.slice();
+      }
+      throw new ExecRequest(nextArgv.length ? nextArgv : [path],
+        Object.fromEntries(nextEnvironment.map((entry) => {
+          const separator = entry.indexOf('=');
+          return separator < 0 ? [entry, ''] : [entry.slice(0, separator), entry.slice(separator + 1)];
+        })), imageId, bytes);
+    }
+    if (nr === 96n) { // gettimeofday
+      const now = Date.now();
+      store(a, 8, BigInt(Math.floor(now / 1000)));
+      store(a + 8n, 8, BigInt((now % 1000) * 1000));
+      if (b !== 0n) { store(b, 4, 0n); store(b + 4n, 4, 0n); }
+      return 0n;
+    }
+    if (nr === 228n) { // clock_gettime
+      const now = Date.now();
+      store(b, 8, BigInt(Math.floor(now / 1000)));
+      store(b + 8n, 8, BigInt((now % 1000) * 1000000));
+      return 0n;
+    }
     out(`unimplemented syscall ${nr}\n`);
     return -38n; // -ENOSYS
+  }
+
+  function loadImage() {
+    current.pages = new Map();
+    for (const { addr, bytes } of imageSegments)
+      bytes.forEach((value, i) => poke(addr + BigInt(i), value));
+    current.brk = 0x10000000n;
+    current.mapped = 0x20000000n;
+  }
+
+  function initializeStack(entry, args, environment) {
+    current.argv = args;
+    current.env = environment;
+    const sp = 0x7ffff000n, random = sp + 0x200n;
+    const randomBytes = new Uint8Array(16);
+    globalThis.crypto?.getRandomValues(randomBytes);
+    writeBytes(random, randomBytes);
+    let next = sp + 0x400n;
+    const argPointers = args.map((arg) => {
+      const at = next;
+      for (const ch of new TextEncoder().encode(`${arg}\0`)) poke(next++, ch);
+      return at;
+    });
+    const envPointers = Object.entries(environment).map(([name, value]) => {
+      const at = next;
+      for (const ch of new TextEncoder().encode(`${name}=${value}\0`)) poke(next++, ch);
+      return at;
+    });
+    const words = [BigInt(args.length), ...argPointers, 0n, ...envPointers, 0n,
+      3n, imagePhdr.addr ?? 0n, 4n, 56n, 5n, imagePhdr.count ?? 0n,
+      6n, 4096n, 7n, 0n, 8n, 0n, 9n, entry,
+      11n, 0n, 12n, 0n, 13n, 0n, 14n, 0n,
+      23n, 0n, 25n, random, 31n, argPointers[0] ?? 0n, 0n, 0n];
+    words.forEach((word, i) => store(sp + 8n * BigInt(i), 8, word));
+    set('rsp', sp);
+  }
+
+  function executeProcess(startPc, followReturns = false) {
+    let pc = startPc;
+    while (true) {
+      try {
+        dispatch(pc);
+        const returnPc = get('rip');
+        if (followReturns && returnPc !== 0n && returnPc !== pc) {
+          pc = returnPc;
+          continue;
+        }
+        current.exited = true;
+        current.exitStatus = Number(get('rax') & 255n);
+        return current.exitStatus;
+      } catch (error) {
+        if (error instanceof Exit) {
+          current.exited = true;
+          current.exitStatus = error.status;
+          return error.status;
+        }
+        if (!(error instanceof ExecRequest)) throw error;
+        if (error.bytes) {
+          const image = loadElf(error.bytes.buffer);
+          imageSegments = image.segments;
+          imagePhdr = image.phdr;
+          imageEntry = image.entry;
+        } else {
+          imageSegments = segments;
+          imagePhdr = phdr;
+          imageEntry = initialImageEntry;
+        }
+        current.imageId = error.imageId;
+        funcs.clear();
+        slot = 1;
+        loadImage();
+        initializeStack(imageEntry, error.argv, error.env);
+        pc = imageEntry;
+      }
+    }
+  }
+
+  function fork(instructionPc, childStack = 0n) {
+    if (!processHooks.fork) return -38n;
+    const registers = new Uint8Array(memory.buffer, STATE, STATE_SIZE).slice();
+    const registerView = new DataView(registers.buffer);
+    registerView.setBigUint64(R.rax, 0n, true);
+    registerView.setBigUint64(R.rip, instructionPc + 2n, true);
+    if (childStack !== 0n) registerView.setBigUint64(R.rsp, childStack, true);
+    const snapshot = {
+      process: {
+        ...current,
+        pid: 0,
+        parentPid: current.pid,
+        pages: new Map([...current.pages].map(([index, bytes]) => [index, bytes.slice()])),
+        signalActions: new Map(current.signalActions),
+        fds: new Map(current.fds),
+        children: new Map(),
+        childSignal: new SharedArrayBuffer(4),
+        exited: false,
+        exitStatus: 0,
+      },
+      filesystem: filesystem.snapshot(),
+      registers,
+      startPc: instructionPc + 2n,
+    };
+    const childStatus = new SharedArrayBuffer(8);
+    const pid = processHooks.fork(snapshot, childStatus, current.childSignal);
+    if (pid > 0) current.children.set(pid, childStatus);
+    return BigInt(pid);
+  }
+
+  function wait4(pidValue, statusPointer, options) {
+    const wanted = signed32(pidValue);
+    const candidates = [...current.children]
+      .filter(([pid]) => wanted <= 0 || pid === wanted);
+    if (candidates.length === 0) return -10n; // -ECHILD
+    let child;
+    const childSignal = new Int32Array(current.childSignal);
+    while (true) {
+      const observed = Atomics.load(childSignal, 0);
+      child = candidates.find(([, status]) => Atomics.load(new Int32Array(status), 0) === 1);
+      if (child) break;
+      if (options & 1n) return 0n;
+      Atomics.wait(childSignal, 0, observed);
+    }
+    const [pid, controlBuffer] = child;
+    const childControl = new Int32Array(controlBuffer);
+    const exitStatus = Atomics.load(childControl, 1);
+    if (statusPointer !== 0n)
+      store(statusPointer, 4, BigInt((exitStatus & 255) << 8));
+    const usagePointer = get('r10');
+    if (usagePointer !== 0n)
+      for (let offset = 0; offset < 144; offset += 8)
+        store(usagePointer + BigInt(offset), 8, 0n);
+    current.children.delete(pid);
+    return BigInt(pid);
   }
 
   function dispatch(pc) {
@@ -89,7 +822,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     let f = funcs.get(pc);
     if (!f) {
       if ((slot + 1) * SLOT > memory.buffer.byteLength) throw new Error('out of module slots');
-      const module = new WebAssembly.Module(translate(pc, slot++ * SLOT));
+      const module = new WebAssembly.Module(translate(pc, slot++ * SLOT, current.imageId));
       const env = { memory };
       for (const imp of WebAssembly.Module.imports(module))
         if (imp.kind === 'function') env[imp.name] = resolve(imp.name);
@@ -147,7 +880,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     if (name === '__remill_sync_hyper_call') return (_, mem) => mem;
     if (name === '__remill_async_hyper_call')
       return (_, pc, mem) => {
-        set('rax', syscall());
+        set('rax', syscall(pc));
         set('rip', pc + 2n); // resume after `syscall`
         return mem;
       };
@@ -159,27 +892,21 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   }
 
   return {
-    run(entry) {
-      // Initial Linux stack: argc, argv, envp, then the auxiliary vector.
-      const sp = 0x7ffff000n, random = sp + 0x200n;
-      let next = sp + 0x400n; // argument strings
-      const args = argv.map((arg) => {
-        const at = next;
-        for (const ch of new TextEncoder().encode(`${arg}\0`)) poke(next++, ch);
-        return at;
-      });
-      const words = [BigInt(args.length), ...args, 0n, 0n,
-        3n, phdr.addr ?? 0n, 4n, 56n, 5n, phdr.count ?? 0n, // AT_PHDR, PHENT, PHNUM
-        6n, 4096n, 25n, random, 0n, 0n]; // AT_PAGESZ, AT_RANDOM, AT_NULL
-      words.forEach((w, i) => store(sp + 8n * BigInt(i), 8, w));
-      set('rsp', sp);
-      try {
-        dispatch(entry);
-      } catch (e) {
-        if (e instanceof Exit) return e.status;
-        throw e;
+    run(entry, snapshot = null) {
+      initialImageEntry = entry;
+      imageEntry = entry;
+      imageSegments = segments;
+      imagePhdr = phdr;
+      if (snapshot) {
+        current = snapshot.process;
+        current.pages = new Map(snapshot.process.pages);
+        filesystem.restore(snapshot.filesystem);
+        new Uint8Array(memory.buffer, STATE, STATE_SIZE).set(snapshot.registers);
+        return executeProcess(snapshot.startPc, true);
       }
-      throw new Error('program returned without calling exit');
+      loadImage();
+      initializeStack(entry, argv, env);
+      return executeProcess(entry);
     },
   };
 }

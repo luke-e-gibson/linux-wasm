@@ -1,0 +1,21 @@
+{
+    "type": "overlay",
+    "name": "disk-bin-overlay",
+    "files": {
+        "bin/hello": {
+            "type": "file",
+            "mode": 493,
+            "contents": { "type": "fetch", "url": "/hello" }
+        },
+        "bin/musl": {
+            "type": "file",
+            "mode": 493,
+            "contents": { "type": "fetch", "url": "/musl" }
+        },
+        "bin/ptr": {
+            "type": "file",
+            "mode": 493,
+            "contents": { "type": "fetch", "url": "/ptr" }
+        } 
+    }
+}

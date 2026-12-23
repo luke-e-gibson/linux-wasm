@@ -1,0 +1,80 @@
+const DATABASE = 'linux-wasm';
+const STORE = 'compiled-functions';
+const VERSION = 1;
+const CACHE_FORMAT = 'wasm-v1';
+
+function openDatabase() {
+  if (!globalThis.indexedDB) throw new Error('IndexedDB is unavailable');
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DATABASE, VERSION);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE))
+        request.result.createObjectStore(STORE, { keyPath: 'key' });
+    };
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close();
+      resolve(request.result);
+    };
+    request.onerror = () => reject(request.error ?? new Error('Could not open function cache'));
+  });
+}
+
+function transact(database, mode, operation) {
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(STORE, mode);
+    let result;
+    const request = operation(transaction.objectStore(STORE));
+    if (request) {
+      request.onsuccess = () => { result = request.result; };
+      request.onerror = () => reject(request.error ?? new Error('Function cache request failed'));
+    }
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = () => reject(transaction.error ?? new Error('Function cache transaction failed'));
+    transaction.onabort = () => reject(transaction.error ?? new Error('Function cache transaction aborted'));
+  });
+}
+
+export async function binaryFingerprint(buffer) {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function functionCacheKey(fingerprint, pc, base) {
+  return `${CACHE_FORMAT}:${fingerprint}:${pc.toString(16)}:${base.toString(16)}`;
+}
+
+export async function openFunctionCache() {
+  const database = await openDatabase();
+  return {
+    async get(key) {
+      const record = await transact(database, 'readonly', (store) => store.get(key));
+      if (!record) return null;
+      const bytes = new Uint8Array(record.bytes);
+      if (!WebAssembly.validate(bytes)) {
+        await transact(database, 'readwrite', (store) => store.delete(key));
+        throw new Error(`discarded invalid cached module ${key}`);
+      }
+      return bytes;
+    },
+    async put(key, bytes) {
+      const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      await transact(database, 'readwrite', (store) =>
+        store.put({ key, bytes: data, createdAt: Date.now() }));
+    },
+    async clear() {
+      await transact(database, 'readwrite', (store) => store.clear());
+    },
+    close() {
+      database.close();
+    },
+  };
+}
+
+export async function clearFunctionCache() {
+  const cache = await openFunctionCache();
+  try {
+    await cache.clear();
+  } finally {
+    cache.close();
+  }
+}

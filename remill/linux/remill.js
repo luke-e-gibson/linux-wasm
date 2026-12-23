@@ -1,26 +1,30 @@
 // Browser wrapper for the web build of remill-lift.
 import createRemill from './remill-lift-22.js';
+import { createWasmInstantiator, loadAsset, loadWasmModule } from './wasm.js';
 
 // Must match the path compiled into the binary.
 const DIR = '/opt/remill/share/remill/22/semantics';
 let semantics;
 
-async function loadSemantics() {
-  const res = await fetch(`${import.meta.env.BASE_URL}remill/amd64.bc`);
-  if (!res.ok) throw new Error(`amd64.bc: HTTP ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes[0] !== 0x42 || bytes[1] !== 0x43) throw new Error('amd64.bc is not LLVM bitcode');
-  return bytes;
+function loadSemantics() {
+  return loadAsset('amd64.bc').then((bytes) => {
+    if (bytes[0] !== 0x42 || bytes[1] !== 0x43) throw new Error('amd64.bc is not LLVM bitcode');
+    return bytes;
+  });
 }
 
 /** Lift amd64 machine code (hex string) to LLVM IR text. */
 export async function lift(hex, address = 0x1000, entry = address) {
-  const bc = await (semantics ??= loadSemantics());
+  const [bc, wasmModule] = await Promise.all([
+    semantics ??= loadSemantics(),
+    loadWasmModule('remill-lift-22.wasm', new URL('./remill-lift-22.wasm', import.meta.url)),
+  ]);
   const log = [];
   // A fresh instance per call, because main() is not written to run twice.
   const mod = await createRemill({
     print: (s) => log.push(s),
     printErr: (s) => log.push(s),
+    instantiateWasm: createWasmInstantiator(wasmModule),
   });
   mod.FS.mkdirTree(DIR);
   mod.FS.writeFile(`${DIR}/amd64.bc`, bc);

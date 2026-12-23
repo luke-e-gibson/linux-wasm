@@ -42,7 +42,6 @@ type TtyState = {
 const TTY_IFLAG_IGNCR = 0x80;
 const TTY_IFLAG_ICRNL = 0x100;
 const TTY_IFLAG_INLCR = 0x40;
-const TTY_OFLAG_ONLCR = 0x4;
 const TTY_LFLAG_ISIG = 0x1;
 const TTY_LFLAG_ICANON = 0x2;
 const TTY_LFLAG_ECHO = 0x8;

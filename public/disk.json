@@ -39,6 +39,11 @@
             "type": "file",
             "mode": 420,
             "contents": { "type": "fetch", "url": "/floating-point.lua" }
+        },
+        "examples/performance.lua": {
+            "type": "file",
+            "mode": 420,
+            "contents": { "type": "fetch", "url": "/performance.lua" }
         }
     }
 }

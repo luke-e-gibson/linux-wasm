@@ -2,6 +2,15 @@
     "type": "overlay",
     "name": "disk-bin-overlay",
     "files": {
+        "usr/bin/busybox": {
+            "type": "file",
+            "mode": 493,
+            "contents": { "type": "fetch", "url": "/busybox" },
+            "precached": {
+                "url": "/busybox.precache",
+                "hash": "c5e3176c26a8e13804366a20b161951f1eda8a0c6b8677a2919134c217377890"
+            }
+        },
         "usr/bin/hello": {
             "type": "file",
             "mode": 493,
@@ -10,7 +19,11 @@
         "usr/bin/lua": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/lua" }
+            "contents": { "type": "fetch", "url": "/lua" },
+            "precached": {
+                "url": "/lua.precache",
+                "hash": "fd36d6970ba383036d88e4470d78d45525e187b7d9d9ab96fad3580d0d7d3843"
+            }
         },
         "usr/bin/musl": {
             "type": "file",
@@ -26,6 +39,6 @@
             "type": "file",
             "mode": 420,
             "contents": { "type": "fetch", "url": "/floating-point.lua" }
-        } 
+        }
     }
 }

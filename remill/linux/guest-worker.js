@@ -1,10 +1,12 @@
 import { createGuest } from './guest.js';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
 
+const PRECOMPILED_BASES_CAPACITY = 4 << 20;
+
 self.onmessage = ({ data }) => {
   const { segments, entry, phdr, argv, env, applets, ctrl, code, stdinBuffer,
     snapshot, filesystemBuffer, disk } = data;
-  const fileHeaderSize = 12;
+  const fileHeaderSize = 16;
   let fileResponse;
   // Ask the page to lift and compile, and sleep until it has.
   const translate = (pc, base, imageId) => {
@@ -17,9 +19,10 @@ self.onmessage = ({ data }) => {
   const out = (text) => self.postMessage({ type: 'out', text });
   const loadFile = (path, url, executable) => {
     if (!fileResponse)
-      fileResponse = new SharedArrayBuffer(fileHeaderSize + MAX_LAZY_FILE_SIZE);
+      fileResponse = new SharedArrayBuffer(
+        fileHeaderSize + MAX_LAZY_FILE_SIZE + PRECOMPILED_BASES_CAPACITY);
     const response = fileResponse;
-    const responseControl = new Int32Array(response, 0, 3);
+    const responseControl = new Int32Array(response, 0, 4);
     Atomics.store(responseControl, 0, 0);
     self.postMessage({ type: 'load-file', path, url, executable, response });
     Atomics.wait(responseControl, 0, 0);
@@ -28,9 +31,14 @@ self.onmessage = ({ data }) => {
       return { error: Atomics.load(responseControl, 2) || 5 };
     }
     const length = Atomics.load(responseControl, 1);
+    const metadataLength = Atomics.load(responseControl, 3);
     const bytes = new Uint8Array(response, fileHeaderSize, length).slice();
+    const metadataBytes = new Uint8Array(
+      response, fileHeaderSize + length, metadataLength);
+    const precompiledBases = metadataLength
+      ? JSON.parse(new TextDecoder().decode(metadataBytes.slice())) : [];
     fileResponse = null;
-    return { bytes };
+    return { bytes, precompiledBases };
   };
   const fork = (childSnapshot, childStatus, notifyParent) => {
     const reply = new SharedArrayBuffer(8);
@@ -42,7 +50,9 @@ self.onmessage = ({ data }) => {
   };
   try {
     const status = createGuest(segments, translate, out, phdr, argv, stdinBuffer, env,
-      applets, { fork, filesystemBuffer, loadFile, diskManifest: disk }).run(entry, snapshot);
+        applets, {
+          fork, filesystemBuffer, loadFile, diskManifest: disk, precompiledBases: data.precompiledBases,
+        }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });
   } catch (e) {
     self.postMessage({ type: 'error', message: String(e.stack ?? e.message ?? e) });

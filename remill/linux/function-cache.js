@@ -1,7 +1,8 @@
 const DATABASE = 'linux-wasm';
 const STORE = 'compiled-functions';
 const VERSION = 1;
-const CACHE_FORMAT = 'wasm-v2'; // Bump when generated compiler output changes.
+export const TOOLCHAIN_VERSION = 'remill-22.1.8-66c488c9911f-irc-v1';
+const CACHE_FORMAT = 'wasm-v3';
 
 function openDatabase() {
   if (!globalThis.indexedDB) throw new Error('IndexedDB is unavailable');
@@ -40,7 +41,7 @@ export async function binaryFingerprint(buffer) {
 }
 
 export function functionCacheKey(fingerprint, pc, base) {
-  return `${CACHE_FORMAT}:${fingerprint}:${pc.toString(16)}:${base.toString(16)}`;
+  return `${CACHE_FORMAT}:${TOOLCHAIN_VERSION}:${fingerprint}:${pc.toString(16)}:${base.toString(16)}`;
 }
 
 export async function openFunctionCache() {

@@ -22,7 +22,7 @@ mkdir -p /dist/bin
 cp build-wasm/bin/lift/remill-lift-22.{js,wasm} /dist/bin/
 
 # Relink the same objects for browsers: ES module, in-memory filesystem.
-cmake -B build-wasm -DCMAKE_EXE_LINKER_FLAGS="$EH -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB --profiling-funcs -sASSERTIONS=1 -sSTACK_OVERFLOW_CHECK=2"
+cmake -B build-wasm -DCMAKE_EXE_LINKER_FLAGS="$EH -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB --profiling-funcs -sASSERTIONS=1 -sSTACK_OVERFLOW_CHECK=2"
 cmake --build build-wasm -j "$JOBS" --target remill-lift-22
 mkdir -p /dist/web
 cp build-wasm/bin/lift/remill-lift-22.{js,wasm} /dist/web/

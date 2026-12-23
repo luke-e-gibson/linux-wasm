@@ -1,0 +1,219 @@
+import { TOOLCHAIN_VERSION } from './function-cache.js';
+
+const DATABASE = 'linux-wasm-precache';
+const STORE = 'bundles';
+const VERSION = 1;
+const MAGIC = new Uint8Array([76, 87, 80, 67, 65, 67, 72, 69]);
+const HEADER_SIZE = 12;
+const MEMORY_PAGE_SIZE = 65536;
+
+function openDatabase() {
+  if (!globalThis.indexedDB) throw new Error('IndexedDB is unavailable');
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DATABASE, VERSION);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE))
+        request.result.createObjectStore(STORE, { keyPath: 'url' });
+    };
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close();
+      resolve(request.result);
+    };
+    request.onerror = () => reject(request.error ?? new Error('Could not open precache'));
+  });
+}
+
+function transact(database, mode, operation) {
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(STORE, mode);
+    const request = operation(transaction.objectStore(STORE));
+    let result;
+    request.onsuccess = () => { result = request.result; };
+    request.onerror = () => reject(request.error ?? new Error('Precache request failed'));
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = () => reject(transaction.error ?? new Error('Precache transaction failed'));
+    transaction.onabort = () => reject(transaction.error ?? new Error('Precache transaction aborted'));
+  });
+}
+
+async function sha256(bytes) {
+  if (!globalThis.crypto?.subtle) throw new Error('SHA-256 is unavailable');
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function parsePrecompiledBundle(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.length < HEADER_SIZE || !MAGIC.every((byte, index) => bytes[index] === byte))
+    throw new Error('invalid precompiled bundle header');
+  const manifestLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    .getUint32(8, true);
+  const dataStart = HEADER_SIZE + manifestLength;
+  if (dataStart > bytes.length) throw new Error('truncated precompiled manifest');
+
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(bytes.subarray(HEADER_SIZE, dataStart)));
+  } catch (error) {
+    throw new Error(`invalid precompiled manifest: ${error.message}`);
+  }
+  if (manifest.format !== 1 || !/^[0-9a-f]{64}$/.test(manifest.binaryHash) ||
+      typeof manifest.toolchainVersion !== 'string' || !Array.isArray(manifest.functions))
+    throw new Error('unsupported precompiled manifest');
+
+  const functions = new Map();
+  const bases = new Set();
+  const ranges = [];
+  for (const fn of manifest.functions) {
+    if (!fn || typeof fn.guestAddress !== 'string' ||
+        !/^0x[0-9a-f]+$/i.test(fn.guestAddress) ||
+        !Number.isSafeInteger(fn.offset) || fn.offset < dataStart ||
+        !Number.isSafeInteger(fn.length) || fn.length <= 0 ||
+        !Number.isSafeInteger(fn.memoryBase) || fn.memoryBase < MEMORY_PAGE_SIZE ||
+        fn.memoryBase % MEMORY_PAGE_SIZE !== 0 ||
+        fn.memoryBase + MEMORY_PAGE_SIZE > 0x100000000 ||
+        fn.offset + fn.length > bytes.length)
+      throw new Error('invalid precompiled function entry');
+    const address = BigInt(fn.guestAddress);
+    if (functions.has(address) || bases.has(fn.memoryBase))
+      throw new Error('duplicate precompiled address or memory base');
+    const end = fn.offset + fn.length;
+    ranges.push([fn.offset, end]);
+    const wasm = bytes.subarray(fn.offset, end);
+    if (!WebAssembly.validate(wasm))
+      throw new Error(`invalid WebAssembly module at ${fn.guestAddress}`);
+    functions.set(address, { bytes: wasm, memoryBase: fn.memoryBase, name: fn.name ?? '' });
+    bases.add(fn.memoryBase);
+  }
+  ranges.sort((a, b) => a[0] - b[0]);
+  for (let index = 1; index < ranges.length; index++)
+    if (ranges[index][0] < ranges[index - 1][1])
+      throw new Error('overlapping precompiled modules');
+  return { manifest, functions };
+}
+
+export async function verifyPrecompiledBundle(input, expectedHash, binaryHash,
+  toolchainVersion = TOOLCHAIN_VERSION) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (await sha256(bytes) !== expectedHash) throw new Error('precompiled bundle hash mismatch');
+  const bundle = parsePrecompiledBundle(bytes);
+  if (bundle.manifest.binaryHash !== binaryHash)
+    throw new Error('precompiled bundle binary hash mismatch');
+  if (bundle.manifest.toolchainVersion !== toolchainVersion)
+    throw new Error('precompiled bundle toolchain version mismatch');
+  return bundle;
+}
+
+async function readResponse(response, onProgress) {
+  if (!response.body?.getReader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    onProgress(bytes.length, Number(response.headers.get('content-length')) || null, true);
+    return bytes;
+  }
+  const total = Number(response.headers.get('content-length')) || null;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let length = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    length += value.length;
+    onProgress(length, total);
+  }
+  onProgress(length, total, true);
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
+export async function loadPrecompiledBundle(spec, binaryHash, onProgress = () => {},
+  onWarning = () => {}, services = {}) {
+  if (spec === null || spec === undefined) return null;
+  if (typeof spec.url !== 'string' || !spec.url ||
+      typeof spec.hash !== 'string' || !/^[0-9a-f]{64}$/.test(spec.hash)) {
+    onWarning('invalid precached URL or hash');
+    return null;
+  }
+
+  let storage = services.storage;
+  try {
+    if (!storage) {
+      try {
+        const database = await openDatabase();
+        storage = {
+          get: (url) => transact(database, 'readonly', (store) => store.get(url)),
+          put: (record) => transact(database, 'readwrite', (store) => store.put(record)),
+          delete: (url) => transact(database, 'readwrite', (store) => store.delete(url)),
+          close: () => database.close(),
+        };
+      } catch (error) {
+        onWarning(`precompiled cache storage unavailable: ${error.message}`);
+      }
+    }
+    if (storage) {
+      try {
+        const cached = await storage.get(spec.url);
+        if (cached) {
+          if (cached.hash === spec.hash && cached.binaryHash === binaryHash &&
+              cached.toolchainVersion === TOOLCHAIN_VERSION) {
+            try {
+              return await verifyPrecompiledBundle(cached.bytes, spec.hash, binaryHash);
+            } catch {
+              await storage.delete(spec.url);
+            }
+          } else {
+            await storage.delete(spec.url);
+          }
+        }
+      } catch (error) {
+        onWarning(`precompiled cache read failed: ${error.message}`);
+        storage.close?.();
+        storage = null;
+      }
+    }
+
+    const fetcher = services.fetcher ?? globalThis.fetch;
+    if (typeof fetcher !== 'function') throw new Error('fetch is unavailable');
+    const response = await fetcher(spec.url);
+    if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
+    const bytes = await readResponse(response, onProgress);
+    const bundle = await verifyPrecompiledBundle(bytes, spec.hash, binaryHash);
+    if (storage) {
+      try {
+        await storage.put({
+          url: spec.url,
+          hash: spec.hash,
+          binaryHash,
+          toolchainVersion: TOOLCHAIN_VERSION,
+          bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        });
+      } catch (error) {
+        onWarning(`precompiled cache write failed: ${error.message}`);
+      }
+    }
+    return bundle;
+  } catch (error) {
+    onWarning(`precompiled bundle unavailable: ${error.message}`);
+    return null;
+  } finally {
+    storage?.close?.();
+  }
+}
+
+export function precompiledFunction(bundle, address) {
+  return bundle?.functions.get(BigInt(address)) ?? null;
+}
+
+export async function clearPrecompiledCache() {
+  const database = await openDatabase();
+  try {
+    await transact(database, 'readwrite', (store) => store.clear());
+  } finally {
+    database.close();
+  }
+}

@@ -4,8 +4,11 @@ import { loadElf } from './linux.js';
 import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.js';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
 import { binaryFingerprint, functionCacheKey, openFunctionCache } from './function-cache.js';
+import { loadPrecompiledBundle, precompiledFunction } from './precompiled-cache.js';
 
-async function translate(code, pc, base, ranges) {
+const PRECOMPILED_BASES_CAPACITY = 4 << 20;
+
+export async function liftFunction(code, pc, ranges) {
   // Lift from a window around pc. Calls that leave it become imports.
   const at = Number(pc - code.addr);
   if (at < 0 || at >= code.bytes.length) throw new Error(`0x${pc.toString(16)} is not code`);
@@ -18,7 +21,11 @@ async function translate(code, pc, base, ranges) {
   }
   const bytes = code.bytes.subarray(start, end);
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  const ir = await lift(hex, Number(code.addr) + start, Number(pc));
+  return lift(hex, Number(code.addr) + start, Number(pc));
+}
+
+export async function translate(code, pc, base, ranges) {
+  const ir = await liftFunction(code, pc, ranges);
   return compile(ir, `sub_${pc.toString(16)}`, base);
 }
 
@@ -34,8 +41,8 @@ function functionRange(ranges, pc) {
   return null;
 }
 
-/** Function names from the symbol table, for the log (empty if stripped). */
-function symbols(v) {
+/** Function names and address ranges from the ELF symbol table. */
+export function symbols(v) {
   const names = new Map();
   const ranges = [];
   const u64 = (o) => Number(v.getBigUint64(o, true));
@@ -59,18 +66,35 @@ function symbols(v) {
   return { names, ranges };
 }
 
-/** Run an ELF, translating each function the first time it is called. */
-export function runElf(buf, out = console.log, argv = ['program'], attachInput = null,
+function precacheEntry(disk, url) {
+  return Object.values(disk?.files ?? {}).find((entry) => entry?.contents?.url === url);
+}
+
+function preloadProgress(out, loaded, total, done = false) {
+  const progress = total ? `${Math.floor(loaded * 100 / total)}%` : `${loaded} bytes`;
+  out(`Downloading precompiled functions: ${progress}${done ? '\n' : '\r'}`);
+}
+
+/** Run an ELF with precached modules and lazy on-demand translation. */
+export async function runElf(buf, out = console.log, argv = ['program'], attachInput = null,
   env = {}, applets = [], disk = null) {
   if (!crossOriginIsolated) throw new Error('set the COOP and COEP headers in vite.config');
   const image = loadElf(buf);
   const { entry, code, segments, phdr } = image;
   const v = new DataView(buf);
   const initialSymbols = symbols(v);
+  const initialFingerprint = binaryFingerprint(buf);
+  const initialPrecached = await loadPrecompiledBundle(
+    precacheEntry(disk, '/busybox')?.precached, await initialFingerprint,
+    (loaded, totalBytes, done) => preloadProgress(out, loaded, totalBytes, done),
+    (warning) => out(`Warning: ${warning}\n`));
+  if (initialPrecached)
+    out(`Loaded ${initialPrecached.functions.size} precompiled functions.\n`);
   const images = new Map([['/busybox', {
     code,
-    fingerprint: binaryFingerprint(buf),
+    fingerprint: initialFingerprint,
     symbols: initialSymbols,
+    precached: initialPrecached,
   }]]);
   const lazyFiles = new Map();
   for (const [path, file] of Object.entries(disk?.files ?? {})) {
@@ -87,9 +111,9 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
     }
     return cacheReady;
   };
-  let compiledCount = 0, cachedCount = 0, total = 0;
+  let compiledCount = 0, cachedCount = 0, precompiledCount = 0, total = 0;
   const loadedFiles = new Map();
-  const fileHeaderSize = 12;
+  const fileHeaderSize = 16;
   const stdinBuffer = attachInput ? new SharedArrayBuffer(8 + INPUT_CAPACITY) : null;
   const filesystemBuffer = new SharedArrayBuffer(8 + FILESYSTEM_BUFFER_CAPACITY);
   return new Promise((resolve, reject) => {
@@ -149,8 +173,9 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
           return;
         }
         if (data.type === 'load-file') {
-          const responseControl = new Int32Array(data.response, 0, 3);
+          const responseControl = new Int32Array(data.response, 0, 4);
           let errno = 5;
+          let precompiledBases = [];
           try {
             const allowedURL = lazyFiles.get(data.path);
             if (!allowedURL || allowedURL !== data.url) {
@@ -176,10 +201,21 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
                 const executableBuffer = bytes.buffer.slice(
                   bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
                 const executable = loadElf(executableBuffer);
+                const fingerprint = binaryFingerprint(executableBuffer);
+                const precached = await loadPrecompiledBundle(
+                  precacheEntry(disk, data.url)?.precached, await fingerprint,
+                  (loaded, totalBytes, done) => preloadProgress(out, loaded, totalBytes, done),
+                  (warning) => out(`Warning: ${warning}\n`));
+                if (precached)
+                  out(`Loaded ${precached.functions.size} precompiled functions for ${data.path}.\n`);
+                precompiledBases = precached
+                  ? [...precached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
+                  : [];
                 images.set(data.path, {
                   code: executable.code,
-                  fingerprint: binaryFingerprint(executableBuffer),
+                  fingerprint,
                   symbols: symbols(new DataView(executableBuffer)),
+                  precached,
                 });
               } catch (error) {
                 errno = 8;
@@ -189,6 +225,16 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
             new Uint8Array(data.response, fileHeaderSize).set(bytes);
             Atomics.store(responseControl, 1, bytes.length);
             Atomics.store(responseControl, 2, 0);
+            let metadata = new TextEncoder().encode(JSON.stringify(precompiledBases));
+            if (metadata.length > PRECOMPILED_BASES_CAPACITY) {
+              out(`Warning: too many precompiled functions for ${data.path}; using on-demand compilation.\n`);
+              precompiledBases = [];
+              metadata = new TextEncoder().encode('[]');
+              images.get(data.path).precached = null;
+            }
+            new Uint8Array(data.response, fileHeaderSize + bytes.length, metadata.length)
+              .set(metadata);
+            Atomics.store(responseControl, 3, metadata.length);
             Atomics.store(responseControl, 0, 1);
           } catch (error) {
             out(`Unable to load ${data.path}: ${error.message}\n`);
@@ -226,7 +272,7 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
         if (data.type === 'exit') {
           markProcessExited(context, data.status);
           if (worker === rootWorker) {
-            console.log(`Compiled ${compiledCount} functions, reused ${cachedCount} cached functions in ${(total / 1000).toFixed(1)}s`);
+            console.log(`Compiled ${compiledCount} functions, reused ${cachedCount} cached and ${precompiledCount} precompiled functions in ${(total / 1000).toFixed(1)}s`);
             finishRoot(resolve, data.status);
           }
           return;
@@ -251,16 +297,25 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
           }
           const key = functionCacheKey(imageFingerprint, data.pc, data.base);
           let wasm = null;
+          const precached = precompiledFunction(targetImage.precached, data.pc);
+          if (precached) {
+            if (data.base !== precached.memoryBase)
+              throw new Error(`precompiled memory base mismatch at 0x${data.pc.toString(16)}`);
+            wasm = precached.bytes;
+            precompiledCount++;
+          }
           if (functionCache && !cacheDisabled) {
-            try {
-              wasm = await functionCache.get(key);
-            } catch (error) {
-              cacheDisabled = true;
-              out(`Function cache read failed: ${error.message}\n`);
+            if (!wasm) {
+              try {
+                wasm = await functionCache.get(key);
+              } catch (error) {
+                cacheDisabled = true;
+                out(`Function cache read failed: ${error.message}\n`);
+              }
             }
           }
-          if (wasm) cachedCount++;
-          else {
+          if (wasm && !precached) cachedCount++;
+          else if (!wasm) {
             const started = performance.now();
             wasm = await translate(targetImage.code, data.pc, data.base, targetImage.symbols.ranges);
             total += performance.now() - started;
@@ -286,6 +341,10 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
       worker.postMessage({
         segments, entry, phdr, argv, env, applets, ctrl, code: shared, stdinBuffer,
         filesystemBuffer, snapshot, processControl, parentSignal, disk,
+        precompiledBases: snapshot?.process?.precompiledBases ??
+          (initialPrecached
+            ? [...initialPrecached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
+            : []),
       });
       return worker;
     };

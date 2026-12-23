@@ -5,20 +5,22 @@ import { loadElf } from './linux.js';
 const STATE = 1024; // where remill's State struct lives in wasm memory
 const SLOT = 65536; // memory given to each translated module
 const STATE_SIZE = 4096;
+const MEMORY_PAGE_SIZE = 65536;
 export const INPUT_CAPACITY = 1 << 20;
 export const FILESYSTEM_BUFFER_CAPACITY = 16 << 20;
 const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 59n, 80n, 81n, 82n,
-  83n, 84n, 87n, 89n, 217n, 257n, 258n, 262n, 263n, 267n, 269n]);
+  83n, 84n, 87n, 89n, 217n, 235n, 257n, 258n, 261n, 262n, 263n, 267n, 269n, 280n]);
 const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
   r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
 
 export class Exit { constructor(status) { this.status = status; } }
 class ExecRequest {
-  constructor(argv, env, imageId, bytes = null) {
+  constructor(argv, env, imageId, bytes = null, precompiledBases = null) {
     this.argv = argv;
     this.env = env;
     this.imageId = imageId;
     this.bytes = bytes;
+    this.precompiledBases = precompiledBases;
   }
 }
 
@@ -26,6 +28,39 @@ class ExecRequest {
 export function createGuest(segments, translate, out, phdr = {}, argv = ['program'],
   stdinBuffer = null, env = {}, applets = [], processHooks = {}) {
   const memory = new WebAssembly.Memory({ initial: 1024 });
+  const precompiledBases = new Map();
+  const reservedBases = new Set();
+  const ensureMemory = (end) => {
+    if (!Number.isSafeInteger(end) || end < 0)
+      throw new Error(`invalid translated module memory range: ${end}`);
+    const requiredPages = Math.ceil(end / MEMORY_PAGE_SIZE);
+    if (requiredPages > 65536) throw new Error('translated modules exceed wasm32 memory');
+    const currentPages = memory.buffer.byteLength / MEMORY_PAGE_SIZE;
+    if (requiredPages > currentPages) memory.grow(requiredPages - currentPages);
+  };
+  const setPrecompiledBases = (entries) => {
+    precompiledBases.clear();
+    reservedBases.clear();
+    let requiredEnd = 0;
+    for (const [address, rawBase] of entries ?? []) {
+      const base = Number(rawBase);
+      if (!Number.isSafeInteger(base) || base < SLOT || base % SLOT !== 0 ||
+          reservedBases.has(base) || precompiledBases.has(BigInt(address)))
+        throw new Error(`invalid or duplicate precompiled memory base: ${base}`);
+      precompiledBases.set(BigInt(address), base);
+      reservedBases.add(base);
+      requiredEnd = Math.max(requiredEnd, base + SLOT);
+    }
+    if (requiredEnd) ensureMemory(requiredEnd);
+  };
+  setPrecompiledBases(processHooks.precompiledBases);
+  const allocateBase = () => {
+    let base = slot * SLOT;
+    while (reservedBases.has(base)) base = ++slot * SLOT;
+    slot++;
+    ensureMemory(base + SLOT);
+    return base;
+  };
   const filesystem = new VirtualFilesystem(applets, processHooks.diskManifest);
   const filesystemBuffer = processHooks.filesystemBuffer;
   const filesystemControl = filesystemBuffer ? new Int32Array(filesystemBuffer, 0, 2) : null;
@@ -42,6 +77,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   let imagePhdr = phdr;
   const makeProcess = (pid, parentPid) => ({
     pid, parentPid, processGroup: pid, imageId: '/busybox', pages: new Map(),
+    precompiledBases: processHooks.precompiledBases ?? [],
     brk: 0x10000000n, mapped: 0x20000000n,
     signalMask: 0n, signalActions: new Map(), cwd: '/',
     fds: new Map([
@@ -132,6 +168,63 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     store(address + 48n, 8, size);
     store(address + 56n, 8, 4096n);
     store(address + 64n, 8, (size + 511n) / 512n);
+    for (const [offset, seconds, nanoseconds] of [
+      [72n, node.atimeSec, node.atimeNsec],
+      [88n, node.mtimeSec, node.mtimeNsec],
+      [104n, node.ctimeSec, node.ctimeNsec],
+    ]) {
+      store(address + offset, 8, BigInt(Math.trunc(seconds ?? 0)));
+      store(address + offset + 8n, 8, BigInt(Math.trunc(nanoseconds ?? 0)));
+    }
+  };
+  const timestampNow = () => {
+    const milliseconds = Date.now();
+    const seconds = Math.floor(milliseconds / 1000);
+    return { seconds, nanoseconds: (milliseconds - seconds * 1000) * 1000000 };
+  };
+  const setNodeTimes = (node, atime, mtime) => {
+    if (atime) {
+      node.atimeSec = atime.seconds;
+      node.atimeNsec = atime.nanoseconds;
+    }
+    if (mtime) {
+      node.mtimeSec = mtime.seconds;
+      node.mtimeNsec = mtime.nanoseconds;
+    }
+    const changed = timestampNow();
+    node.ctimeSec = changed.seconds;
+    node.ctimeNsec = changed.nanoseconds;
+  };
+  const updateNodeTimes = (node, pointer, format) => {
+    const now = timestampNow();
+    if (pointer === 0n) {
+      setNodeTimes(node, now, now);
+      return 0;
+    }
+    const values = [];
+    for (let index = 0; index < 2; index++) {
+      const offset = pointer + 16n * BigInt(index);
+      const seconds = BigInt.asIntN(64, load(offset, 8));
+      const fraction = BigInt.asIntN(64, load(offset + 8n, 8));
+      if (format === 'timespec' && fraction === 1073741822n) {
+        values.push(null);
+        continue;
+      }
+      if (format === 'timespec' && fraction === 1073741823n) {
+        values.push(now);
+        continue;
+      }
+      const limit = format === 'timespec' ? 1000000000n : 1000000n;
+      if (fraction < 0n || fraction >= limit) return -22;
+      const numericSeconds = Number(seconds);
+      if (!Number.isSafeInteger(numericSeconds)) return -22;
+      values.push({
+        seconds: numericSeconds,
+        nanoseconds: format === 'timespec' ? Number(fraction) : Number(fraction) * 1000,
+      });
+    }
+    if (values[0] || values[1]) setNodeTimes(node, values[0], values[1]);
+    return 0;
   };
   const allocateFd = () => {
     let fd = 3;
@@ -147,6 +240,9 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     const end = Math.min(description.node.data.length, description.offset + length);
     const bytes = description.node.data.slice(description.offset, end);
     description.offset = end;
+    const accessed = timestampNow();
+    description.node.atimeSec = accessed.seconds;
+    description.node.atimeNsec = accessed.nanoseconds;
     return { bytes };
   };
   const readToBuffer = (description, address, length) => {
@@ -188,16 +284,20 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     description.node.loaded = true;
     description.node.lazyURL = null;
     description.offset = end;
+    setNodeTimes(description.node, null, timestampNow());
     return { length: bytes.length };
   };
   const loadLazyFile = (path, node, executable = false) => {
-    if (!node.lazyURL) return node.loaded ? { bytes: node.data } : { error: -2 };
+    if (!node.lazyURL) return node.loaded
+      ? { bytes: node.data, precompiledBases: node.precompiledBases ?? [] }
+      : { error: -2 };
     const cached = lazyFileData.get(node.lazyURL);
     if (cached && !node.loaded) {
       node.data = cached;
       node.loaded = true;
     }
-    if (node.loaded && !executable) return { bytes: node.data };
+    if (node.loaded && !executable)
+      return { bytes: node.data, precompiledBases: node.precompiledBases ?? [] };
     if (!processHooks.loadFile) return { error: -38 };
     const result = processHooks.loadFile(path, node.lazyURL, executable);
     if (result.error !== undefined) return { error: -result.error };
@@ -207,7 +307,8 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       node.data = result.bytes;
       node.loaded = true;
     }
-    return { bytes: node.data };
+    if (executable) node.precompiledBases = result.precompiledBases ?? [];
+    return { bytes: node.data, precompiledBases: node.precompiledBases ?? [] };
   };
 
   function filesystemSnapshotBytes() {
@@ -331,11 +432,14 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       let node = result.node;
       let resolvedPath = result.path;
       if (!node && flags & 0x40) {
-        resolvedPath = filesystem.resolve(path, current.cwd,
-          path.startsWith('/') ? null : current.fds.get(dirfd)?.path);
-        if (resolvedPath === null) return -2n;
-        const parent = resolvedPath.slice(0, resolvedPath.lastIndexOf('/')) || '/';
-        if (filesystem.nodes.get(parent)?.type !== 'directory') return -2n;
+        const separator = path.lastIndexOf('/');
+        const name = path.slice(separator + 1);
+        if (!name || name === '.' || name === '..') return -2n;
+        const parentPath = separator < 0 ? '.' : path.slice(0, separator) || '/';
+        const parent = pathAt(parentPath, dirfd);
+        if (!parent.node) return BigInt(parent.error ?? -2);
+        if (parent.node.type !== 'directory') return -20n;
+        resolvedPath = parent.path === '/' ? `/${name}` : `${parent.path}/${name}`;
         filesystem.addFile(resolvedPath, new Uint8Array(), mode & ~current.umask);
         node = filesystem.nodes.get(resolvedPath);
       }
@@ -347,6 +451,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
         node.data = new Uint8Array();
         node.loaded = true;
         node.lazyURL = null;
+        setNodeTimes(node, null, timestampNow());
       }
       const fd = allocateFd();
       current.fds.set(fd, {
@@ -580,6 +685,29 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       return BigInt(filesystem.remove(path, current.cwd,
         dirfd === -100 ? null : current.fds.get(dirfd)?.path));
     }
+    if (nr === 235n || nr === 261n || nr === 280n) { // utimes, futimesat, utimensat
+      const dirfd = nr === 235n ? -100 : signed32(a);
+      const pathPointer = nr === 235n ? a : b;
+      const timesPointer = nr === 235n ? b : c;
+      const flags = nr === 280n ? Number(BigInt.asUintN(32, get('r10'))) : 0;
+      if (nr === 280n && (flags & ~0x1100)) return -22n;
+      if (pathPointer === 0n) return -14n;
+      const path = readCString(pathPointer);
+      if (path === null) return -36n;
+      let node;
+      if (nr === 280n && path === '' && (flags & 0x1000)) {
+        const descriptor = current.fds.get(dirfd);
+        if (!descriptor || descriptor.kind !== 'node') return -9n;
+        node = descriptor.node;
+      } else {
+        if (path === '') return -2n;
+        const result = pathAt(path, dirfd, !(flags & 0x100));
+        if (!result.node) return BigInt(result.error ?? -2);
+        node = result.node;
+      }
+      return BigInt(updateNodeTimes(node, timesPointer,
+        nr === 280n ? 'timespec' : 'timeval'));
+    }
     if (nr === 82n) { // rename
       const oldPath = readCString(a), newPath = readCString(b);
       if (oldPath === null || newPath === null) return -36n;
@@ -780,17 +908,19 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       if (!nextArgv || !nextEnvironment) return -14n;
       const imageId = executable.path === '/bin/busybox' ? '/busybox' : executable.path;
       let bytes = null;
+      let precompiledBases = null;
       if (imageId !== '/busybox') {
         if (!executable.node.lazyURL) return -8n; // -ENOEXEC
         const loaded = loadLazyFile(executable.path, executable.node, true);
         if (loaded.error !== undefined) return BigInt(loaded.error);
         bytes = loaded.bytes.slice();
+        precompiledBases = loaded.precompiledBases;
       }
       throw new ExecRequest(nextArgv.length ? nextArgv : [path],
         Object.fromEntries(nextEnvironment.map((entry) => {
           const separator = entry.indexOf('=');
           return separator < 0 ? [entry, ''] : [entry.slice(0, separator), entry.slice(separator + 1)];
-        })), imageId, bytes);
+        })), imageId, bytes, precompiledBases);
     }
     if (nr === 96n) { // gettimeofday
       const now = Date.now();
@@ -875,6 +1005,10 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
           imageEntry = initialImageEntry;
         }
         current.imageId = error.imageId;
+        if (error.precompiledBases) {
+          setPrecompiledBases(error.precompiledBases);
+          current.precompiledBases = error.precompiledBases;
+        }
         funcs.clear();
         slot = 1;
         loadImage();
@@ -945,8 +1079,9 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     pc = BigInt.asUintN(64, pc);
     let f = funcs.get(pc);
     if (!f) {
-      if ((slot + 1) * SLOT > memory.buffer.byteLength) throw new Error('out of module slots');
-      const module = new WebAssembly.Module(translate(pc, slot++ * SLOT, current.imageId));
+      const base = precompiledBases.get(pc) ?? allocateBase();
+      ensureMemory(base + SLOT);
+      const module = new WebAssembly.Module(translate(pc, base, current.imageId));
       const env = { memory };
       for (const imp of WebAssembly.Module.imports(module))
         if (imp.kind === 'function') env[imp.name] = resolve(imp.name);

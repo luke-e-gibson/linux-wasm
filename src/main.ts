@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit"
 
 import { runElf } from './remill/runner.js';
 import { clearFunctionCache } from './remill/function-cache.js';
+import { clearPrecompiledCache } from './remill/precompiled-cache.js';
 
 const term = new Terminal({
   convertEol: true,
@@ -14,7 +15,7 @@ const clearCacheButton = document.getElementById('clear-cache') as HTMLButtonEle
 clearCacheButton.addEventListener('click', async () => {
   clearCacheButton.disabled = true;
   try {
-    await clearFunctionCache();
+    await Promise.all([clearFunctionCache(), clearPrecompiledCache()]);
     window.dispatchEvent(new Event('function-cache-cleared'));
     term.write('\r\nCompiled function cache cleared.\r\n');
   } catch (error) {

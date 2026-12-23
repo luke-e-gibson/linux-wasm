@@ -47,6 +47,7 @@ test('adds manifest files lazily without fetching their contents', () => {
         type: 'file',
         mode: 0o755,
         contents: { type: 'fetch', url: '/hello' },
+        precached: { url: '/hello.precache', hash: 'a'.repeat(64) },
       },
     },
   });

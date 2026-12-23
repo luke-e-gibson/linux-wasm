@@ -8,6 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test",
+    "build:assets": "node scripts/build.js",
+    "build:assets-copy": "node scripts/build.js --copy-only",
+    "precompile": "node scripts/precompile.mjs",
     "build-remill": "cd ./remill && docker build --target artifacts -o dist ."
   },
   "devDependencies": {

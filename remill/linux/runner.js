@@ -70,9 +70,9 @@ function precacheEntry(disk, url) {
   return Object.values(disk?.files ?? {}).find((entry) => entry?.contents?.url === url);
 }
 
-function preloadProgress(out, loaded, total, done = false) {
+function preloadProgress(loaded, total) {
   const progress = total ? `${Math.floor(loaded * 100 / total)}%` : `${loaded} bytes`;
-  out(`Downloading precompiled functions: ${progress}${done ? '\n' : '\r'}`);
+  console.info(`Downloading precompiled functions: ${progress}`);
 }
 
 /** Run an ELF with precached modules and lazy on-demand translation. */
@@ -86,10 +86,10 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
   const initialFingerprint = binaryFingerprint(buf);
   const initialPrecached = await loadPrecompiledBundle(
     precacheEntry(disk, '/busybox')?.precached, await initialFingerprint,
-    (loaded, totalBytes, done) => preloadProgress(out, loaded, totalBytes, done),
+    (loaded, totalBytes) => preloadProgress(loaded, totalBytes),
     (warning) => out(`Warning: ${warning}\n`));
   if (initialPrecached)
-    out(`Loaded ${initialPrecached.functions.size} precompiled functions.\n`);
+    console.info(`Loaded ${initialPrecached.functions.size} precompiled functions.`);
   const images = new Map([['/busybox', {
     code,
     fingerprint: initialFingerprint,
@@ -204,10 +204,11 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
                 const fingerprint = binaryFingerprint(executableBuffer);
                 const precached = await loadPrecompiledBundle(
                   precacheEntry(disk, data.url)?.precached, await fingerprint,
-                  (loaded, totalBytes, done) => preloadProgress(out, loaded, totalBytes, done),
+                  (loaded, totalBytes) => preloadProgress(loaded, totalBytes),
                   (warning) => out(`Warning: ${warning}\n`));
                 if (precached)
-                  out(`Loaded ${precached.functions.size} precompiled functions for ${data.path}.\n`);
+                  console.info(
+                    `Loaded ${precached.functions.size} precompiled functions for ${data.path}.`);
                 precompiledBases = precached
                   ? [...precached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
                   : [];

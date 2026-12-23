@@ -1,6 +1,6 @@
 // Usage (from the Vite project root):
-//   node scripts/build-wasm.mjs              build everything and copy it into the app
-//   node scripts/build-wasm.mjs --copy-only  just copy the existing outputs
+//   node scripts/build.js              build everything and copy it into the app
+//   node scripts/build.js --copy-only  just copy the existing outputs
 // REMILL_DIR overrides where the Docker build files are. JOBS sets parallelism.
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';

@@ -50,7 +50,7 @@ if (!process.argv.includes('--copy-only')) {
 const web = join(remill, 'dist', 'web');
 const out = join(irc, 'dist-irc');
 const files = {
-  'src/remill': [
+  'src/wasm': [
     join(web, 'remill-lift-22.js'), join(web, 'remill-lift-22.wasm'),
     join(out, 'irc.js'), join(out, 'irc.wasm'),
   ],

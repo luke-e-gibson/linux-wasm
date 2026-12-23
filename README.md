@@ -21,7 +21,7 @@ pnpm install
 
 Generate the browser runtime assets with Docker before the first development
 build. The generated JavaScript and WebAssembly bundles are copied into
-`src/remill/` and are not committed:
+`src/wasm/` and are not committed:
 
 ```powershell
 pnpm build:assets
@@ -40,7 +40,7 @@ The build type-checks TypeScript before writing the production output to `dist/`
 ## Rebuild native and WebAssembly assets
 
 The Docker asset build generates the Remill and IRC JavaScript/WebAssembly
-bundles and copies those generated files into `src/remill/`. The application
+bundles and copies those generated files into `src/wasm/`. The application
 code is organized under `src/compiler/` (lifting and compilation), `src/runtime/`
 (guest runtime, filesystem, ELF loader, and worker runner), and `src/cache/`
 (IndexedDB caches). `pnpm build:assets` also rebuilds the Lua executable and

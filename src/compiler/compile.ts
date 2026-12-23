@@ -5,7 +5,7 @@ import { createWasmInstantiator, loadAsset, loadWasmModule } from './wasm.ts';
 export async function compile(ir, entry, base) {
   const log = [];
   const [wasmModule, builtins] = await Promise.all([
-    loadWasmModule('irc.wasm', new URL('../remill/irc.wasm', import.meta.url)),
+    loadWasmModule('irc.wasm', new URL('../wasm/irc.wasm', import.meta.url)),
     loadAsset('builtins.a'),
   ]);
   const mod = await createIrc({

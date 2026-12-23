@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build-remill": "cd ./remill && docker build --target artifacts -o dist ."
   },
   "devDependencies": {
     "typescript": "~7.1.2",

@@ -1,5 +1,5 @@
 import createIrc from './irc.js';
-import { createWasmInstantiator, loadAsset, loadWasmModule } from './wasm.js';
+import { createWasmInstantiator, loadAsset, loadWasmModule } from './wasm.ts';
 
 /** Compile lifted IR to a module whose data and stack start at `base`. */
 export async function compile(ir, entry, base) {

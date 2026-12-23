@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { normalizePath, VirtualFilesystem } from './filesystem.js';
+import { normalizePath, VirtualFilesystem } from '../src/remill/filesystem.ts';
 
 test('normalizes relative paths against the working directory', () => {
   assert.equal(normalizePath('../bin/./ls', '/usr/local'), '/usr/bin/ls');

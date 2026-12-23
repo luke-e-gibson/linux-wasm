@@ -1,4 +1,4 @@
-import { TOOLCHAIN_VERSION } from './function-cache.js';
+import { TOOLCHAIN_VERSION } from './function-cache.ts';
 
 const DATABASE = 'linux-wasm-precache';
 const STORE = 'bundles';

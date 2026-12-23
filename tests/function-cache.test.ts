@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { functionCacheKey } from './function-cache.js';
+import { functionCacheKey } from '../src/remill/function-cache.ts';
 
 test('function cache keys distinguish binary, guest address, and module base', () => {
   const first = functionCacheKey('binary-a', 0x401000n, 65536);

@@ -6,7 +6,7 @@ included test executables.
 
 ## Prerequisites
 
-- Node.js 22 and pnpm
+- Node.js 22.6+ and pnpm
 - Docker Desktop configured for Linux containers
 - Internet access for the first native asset build
 - At least 16 GB of memory is recommended for building Remill
@@ -35,7 +35,7 @@ pnpm build
 pnpm preview
 ```
 
-The production output is written to `dist/`.
+The build type-checks TypeScript before writing the production output to `dist/`.
 
 ## Rebuild native and WebAssembly assets
 
@@ -86,6 +86,8 @@ The command writes a `.precache` bundle and updates `public/disk.json`. Use
 `-o` to choose an output directory; it defaults to `public/`.
 
 ## Tests
+
+Test files live in `tests/` and are run with Node.js TypeScript support:
 
 ```powershell
 pnpm test

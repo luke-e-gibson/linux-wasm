@@ -1,5 +1,5 @@
-import { createGuest } from './guest.js';
-import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
+import { createGuest } from './guest.ts';
+import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
 
 const PRECOMPILED_BASES_CAPACITY = 4 << 20;
 

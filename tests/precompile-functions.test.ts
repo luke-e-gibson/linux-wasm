@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { compileFunctions } from './precompile-functions.js';
+import { compileFunctions } from '../src/remill/precompile-functions.ts';
 
 const emptyModule = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]);
 const callModule = Uint8Array.from([

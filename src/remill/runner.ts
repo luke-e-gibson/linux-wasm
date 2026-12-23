@@ -1,10 +1,10 @@
-import { lift } from './remill.js';
-import { compile } from './compile.js';
-import { loadElf } from './linux.js';
-import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.js';
-import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
-import { binaryFingerprint, functionCacheKey, openFunctionCache } from './function-cache.js';
-import { loadPrecompiledBundle, precompiledFunction } from './precompiled-cache.js';
+import { lift } from './remill.ts';
+import { compile } from './compile.ts';
+import { loadElf } from './linux.ts';
+import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.ts';
+import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
+import { binaryFingerprint, functionCacheKey, openFunctionCache } from './function-cache.ts';
+import { loadPrecompiledBundle, precompiledFunction } from './precompiled-cache.ts';
 
 const PRECOMPILED_BASES_CAPACITY = 4 << 20;
 
@@ -158,7 +158,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
     const startWorker = ({ pid, snapshot = null, processControl = null, parentSignal = null }) => {
       const ctrl = new Int32Array(new SharedArrayBuffer(8));
       const shared = new Uint8Array(new SharedArrayBuffer(16 << 20));
-      const worker = new Worker(new URL('./guest-worker.js', import.meta.url), { type: 'module' });
+      const worker = new Worker(new URL('./guest-worker.ts', import.meta.url), { type: 'module' });
       const context = { worker, pid, ctrl, shared, processControl, parentSignal };
       workers.set(worker, context);
       if (pid === 1) rootWorker = worker;

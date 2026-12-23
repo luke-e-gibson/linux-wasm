@@ -1,6 +1,6 @@
 // The runtime: guest memory, Remill intrinsics, syscalls and the dispatcher.
-import { VirtualFilesystem } from './filesystem.js';
-import { loadElf } from './linux.js';
+import { VirtualFilesystem } from './filesystem.ts';
+import { loadElf } from './linux.ts';
 
 const STATE = 1024; // where remill's State struct lives in wasm memory
 const SLOT = 65536; // memory given to each translated module

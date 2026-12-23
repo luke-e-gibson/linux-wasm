@@ -2,9 +2,9 @@ import "@xterm/xterm/css/xterm.css"
 import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 
-import { runElf } from './remill/runner.js';
-import { clearFunctionCache } from './remill/function-cache.js';
-import { clearPrecompiledCache } from './remill/precompiled-cache.js';
+import { runElf } from './remill/runner.ts';
+import { clearFunctionCache } from './remill/function-cache.ts';
+import { clearPrecompiledCache } from './remill/precompiled-cache.ts';
 
 const term = new Terminal({
   convertEol: true,

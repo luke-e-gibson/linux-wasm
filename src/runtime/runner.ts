@@ -163,7 +163,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
     return bundle;
   };
   const initialPrecached = await loadPrecached(
-    precacheEntry(disk, '/busybox')?.precached, initialFingerprint);
+    precacheEntry(disk, '/busybox.elf')?.precached, initialFingerprint);
   if (status.snapshot().phase === 'loading') status.setIdle('Ready');
   const images = new Map([['/busybox', {
     code,
@@ -236,6 +236,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
         }
       }
       if (workers.delete(context.worker)) updateStats();
+      status.stopExecuting(context);
       context.worker.terminate();
       cleanupWhenIdle();
     };
@@ -256,6 +257,10 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
         }
       };
       worker.onmessage = async ({ data }) => {
+        if (data.type === 'executing') {
+          status.setExecuting(context, data.application);
+          return;
+        }
         if (data.type === 'out') {
           out(data.text);
           return;

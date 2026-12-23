@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test tests/filesystem.test.ts tests/function-cache.test.ts tests/linux.test.ts tests/precompile-functions.test.ts tests/precompiled-cache.test.ts",
+    "test": "node --experimental-strip-types --test tests/filesystem.test.ts tests/function-cache.test.ts tests/linux.test.ts tests/precompile-functions.test.ts tests/precompiled-cache.test.ts tests/status.test.ts",
     "build:assets": "node scripts/build.js",
     "build:assets-copy": "node scripts/build.js --copy-only",
     "precompile": "node --experimental-strip-types scripts/precompile.mjs",

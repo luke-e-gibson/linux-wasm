@@ -5,35 +5,35 @@
         "usr/bin/busybox": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/busybox" },
+            "contents": { "type": "fetch", "url": "/busybox.elf" },
             "precached": {
-                "url": "/busybox.precache",
+                "url": "/busybox.elf.precache",
                 "hash": "c5e3176c26a8e13804366a20b161951f1eda8a0c6b8677a2919134c217377890"
             }
         },
         "usr/bin/hello": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/hello" }
+            "contents": { "type": "fetch", "url": "/hello.elf" }
         },
         "usr/bin/lua": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/lua" },
+            "contents": { "type": "fetch", "url": "/lua.elf" },
             "precached": {
-                "url": "/lua.precache",
+                "url": "/lua.elf.precache",
                 "hash": "fd36d6970ba383036d88e4470d78d45525e187b7d9d9ab96fad3580d0d7d3843"
             }
         },
         "usr/bin/musl": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/musl" }
+            "contents": { "type": "fetch", "url": "/musl.elf" }
         },
         "usr/bin/ptr": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/ptr" }
+            "contents": { "type": "fetch", "url": "/ptr.elf" }
         },
         "usr/share/lua-tests/floating-point.lua": {
             "type": "file",

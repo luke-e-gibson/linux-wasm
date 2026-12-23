@@ -25,6 +25,51 @@ type NodeDescriptor = {
 };
 type StdioDescriptor = { kind: 'stdin' | 'stdout' | 'stderr'; offset: number };
 type FileDescriptor = NodeDescriptor | StdioDescriptor;
+type Termios = {
+  iflag: number;
+  oflag: number;
+  cflag: number;
+  lflag: number;
+  cc: number[];
+};
+type TtyState = {
+  termios: Termios;
+  line: number[];
+  pending: number[];
+  emptyRead: boolean;
+  quoteNext: boolean;
+};
+const TTY_IFLAG_IGNCR = 0x80;
+const TTY_IFLAG_ICRNL = 0x100;
+const TTY_IFLAG_INLCR = 0x40;
+const TTY_OFLAG_ONLCR = 0x4;
+const TTY_LFLAG_ISIG = 0x1;
+const TTY_LFLAG_ICANON = 0x2;
+const TTY_LFLAG_ECHO = 0x8;
+const TTY_LFLAG_ECHOE = 0x10;
+const TTY_LFLAG_ECHOK = 0x20;
+const TTY_LFLAG_ECHOCTL = 0x200;
+const TTY_LFLAG_ECHOKE = 0x800;
+const TTY_LFLAG_IEXTEN = 0x8000;
+const TTY_CC_VINTR = 0;
+const TTY_CC_VQUIT = 1;
+const TTY_CC_VERASE = 2;
+const TTY_CC_VKILL = 3;
+const TTY_CC_VEOF = 4;
+const TTY_CC_VSUSP = 10;
+const TTY_CC_VEOL = 11;
+const TTY_CC_VREPRINT = 12;
+const TTY_CC_VWERASE = 14;
+const TTY_CC_VLNEXT = 15;
+const defaultTermios = (): Termios => ({
+  iflag: 0x500, // ICRNL | IXON
+  oflag: 0x5, // OPOST | ONLCR
+  cflag: 0xbf, // B38400 | CS8 | CREAD
+  lflag: TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO |
+    TTY_LFLAG_ECHOE | TTY_LFLAG_ECHOK | TTY_LFLAG_ECHOCTL |
+    TTY_LFLAG_ECHOKE | TTY_LFLAG_IEXTEN,
+  cc: [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+});
 type Process = {
   pid: number;
   parentPid: number;
@@ -45,6 +90,7 @@ type Process = {
   umask: number;
   argv?: string[];
   env?: Record<string, string>;
+  tty: TtyState;
 };
 type LoadFileResult = {
   bytes?: Uint8Array;
@@ -58,7 +104,14 @@ type ProcessHooks = {
   loadFile?: (path: string, url: string, executable: boolean) => LoadFileResult;
   fork?: (snapshot: any, childStatus: SharedArrayBuffer,
     notifyParent: SharedArrayBuffer) => number;
+  onExec?: (application: string) => void;
 };
+
+function applicationName(imageId: string, argv?: string[]) {
+  const fromArgv = argv?.[0]?.split('/').filter(Boolean).pop();
+  const fromImage = imageId.split('/').filter(Boolean).pop();
+  return fromArgv || fromImage || imageId || 'program';
+}
 
 export class Exit {
   status: number;
@@ -144,6 +197,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     ]),
     children: new Map(), childSignal: new SharedArrayBuffer(4),
     exited: false, exitStatus: 0, umask: 0o022,
+    tty: {
+      termios: defaultTermios(), line: [], pending: [],
+      emptyRead: false, quoteNext: false,
+    },
   });
   let current = makeProcess(1, 0);
 
@@ -172,6 +229,202 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     while (exponent > 1023) { value *= 2 ** 1023; exponent -= 1023; }
     while (exponent < -1022) { value *= 2 ** -1022; exponent += 1022; }
     return value * 2 ** exponent;
+  };
+
+  const ttyDecoder = new TextDecoder();
+  const ttyEcho = (text: string) => {
+    if (text) out(text);
+  };
+  const writeTermios = (address: bigint, termios: Termios) => {
+    for (let offset = 0; offset < 60; offset += 4) store(address + BigInt(offset), 4, 0n);
+    store(address, 4, BigInt(termios.iflag >>> 0));
+    store(address + 4n, 4, BigInt(termios.oflag >>> 0));
+    store(address + 8n, 4, BigInt(termios.cflag >>> 0));
+    store(address + 12n, 4, BigInt(termios.lflag >>> 0));
+    termios.cc.forEach((value, index) =>
+      store(address + 17n + BigInt(index), 1, BigInt(value & 0xff)));
+    store(address + 52n, 4, 38400n);
+    store(address + 56n, 4, 38400n);
+  };
+  const readTermios = (address: bigint, termios: Termios) => {
+    termios.iflag = Number(load(address, 4)) >>> 0;
+    termios.oflag = Number(load(address + 4n, 4)) >>> 0;
+    termios.cflag = Number(load(address + 8n, 4)) >>> 0;
+    termios.lflag = Number(load(address + 12n, 4)) >>> 0;
+    termios.cc = Array.from({ length: 19 }, (_, index) =>
+      Number(load(address + 17n + BigInt(index), 1)) & 0xff);
+  };
+  const rawInputAvailable = () => stdinIndex
+    ? (Atomics.load(stdinIndex, 1) - Atomics.load(stdinIndex, 0)) >>> 0 : 0;
+  const ttyInputAvailable = () => {
+    const termios = current.tty.termios;
+    if (!(termios.lflag & TTY_LFLAG_ICANON)) return rawInputAvailable();
+    return current.tty.pending.length + (current.tty.emptyRead ? 1 : 0);
+  };
+  const readRawByte = (block: boolean): number | null => {
+    if (!stdinIndex || !stdinBytes) return null;
+    let head = Atomics.load(stdinIndex, 0) >>> 0;
+    let tail = Atomics.load(stdinIndex, 1) >>> 0;
+    if (head === tail) {
+      if (!block) return null;
+      while (head === tail) {
+        Atomics.wait(stdinIndex, 1, tail | 0);
+        head = Atomics.load(stdinIndex, 0) >>> 0;
+        tail = Atomics.load(stdinIndex, 1) >>> 0;
+      }
+    }
+    const value = stdinBytes[head % INPUT_CAPACITY];
+    Atomics.store(stdinIndex, 0, ((head + 1) >>> 0) | 0);
+    Atomics.notify(stdinIndex, 0);
+    return value;
+  };
+  const ttyEchoByte = (termios: Termios, value: number) => {
+    if (!(termios.lflag & TTY_LFLAG_ECHO)) return;
+    if (value === 10 || value === 13) {
+      ttyEcho('\r\n');
+      return;
+    }
+    if (value < 32) {
+      if (termios.lflag & TTY_LFLAG_ECHOCTL)
+        ttyEcho(`^${String.fromCharCode(value ^ 0x40)}`);
+      else ttyEcho(String.fromCharCode(value));
+      return;
+    }
+    if (value === 127) {
+      if (termios.lflag & TTY_LFLAG_ECHOCTL) ttyEcho('^?');
+      else ttyEcho(String.fromCharCode(value));
+      return;
+    }
+    if (value < 128) {
+      ttyEcho(String.fromCharCode(value));
+      return;
+    }
+    const decoded = ttyDecoder.decode(Uint8Array.of(value), { stream: true });
+    if (decoded) ttyEcho(decoded);
+  };
+  const ttyEchoErase = (termios: Termios, values: number[]) => {
+    if (!(termios.lflag & TTY_LFLAG_ECHO) || values.length === 0) return;
+    if (termios.lflag & TTY_LFLAG_ECHOE) {
+      let count = 0;
+      for (const value of values) if ((value & 0xc0) !== 0x80) count++;
+      if (count === 0) count = values.length;
+      ttyEcho('\b \b'.repeat(count));
+    } else {
+      for (const value of values) ttyEchoByte(termios, value);
+    }
+  };
+  const ttyCommit = (tty: TtyState) => {
+    tty.pending.push(...tty.line);
+    tty.line = [];
+  };
+  const ttyProcessCanonicalByte = (tty: TtyState, raw: number) => {
+    const termios = tty.termios;
+    let value = raw;
+    if ((termios.iflag & TTY_IFLAG_IGNCR) && value === 13) return;
+    if ((termios.iflag & TTY_IFLAG_ICRNL) && value === 13) value = 10;
+    else if ((termios.iflag & TTY_IFLAG_INLCR) && value === 10) value = 13;
+    if (tty.quoteNext) {
+      tty.quoteNext = false;
+      tty.line.push(value);
+      ttyEchoByte(termios, value);
+      return;
+    }
+    const lflag = termios.lflag;
+    const cc = termios.cc;
+    const matchesControl = (index: number) => {
+      const control = cc[index];
+      return control !== 0 && value === control;
+    };
+    if ((lflag & TTY_LFLAG_IEXTEN) && matchesControl(TTY_CC_VLNEXT)) {
+      tty.quoteNext = true;
+      if (lflag & TTY_LFLAG_ECHO) ttyEcho('^\\');
+      return;
+    }
+    if (value === 10 || matchesControl(TTY_CC_VEOL)) {
+      tty.line.push(value);
+      ttyEchoByte(termios, value);
+      ttyCommit(tty);
+      return;
+    }
+    if (matchesControl(TTY_CC_VEOF)) {
+      if (tty.line.length === 0) tty.emptyRead = true;
+      else ttyCommit(tty);
+      return;
+    }
+    if (matchesControl(TTY_CC_VERASE) || value === 8) {
+      if (tty.line.length > 0) {
+        let start = tty.line.length - 1;
+        while (start > 0 && (tty.line[start] & 0xc0) === 0x80) start--;
+        const removed = tty.line.splice(start);
+        ttyEchoErase(termios, removed);
+      }
+      return;
+    }
+    if (matchesControl(TTY_CC_VKILL)) {
+      const removed = tty.line.splice(0);
+      ttyEchoErase(termios, removed);
+      return;
+    }
+    if (matchesControl(TTY_CC_VWERASE)) {
+      let start = tty.line.length;
+      while (start > 0 && tty.line[start - 1] === 32) start--;
+      while (start > 0 && tty.line[start - 1] !== 32 && tty.line[start - 1] !== 9) start--;
+      const removed = tty.line.splice(start);
+      ttyEchoErase(termios, removed);
+      return;
+    }
+    if ((lflag & TTY_LFLAG_ISIG) && matchesControl(TTY_CC_VINTR)) {
+      tty.line = [];
+      if (lflag & TTY_LFLAG_ECHO)
+        ttyEcho((lflag & TTY_LFLAG_ECHOCTL) ? '^C\r\n' : '\x03');
+      return;
+    }
+    if ((lflag & TTY_LFLAG_ISIG) &&
+        (matchesControl(TTY_CC_VQUIT) || matchesControl(TTY_CC_VSUSP))) {
+      tty.line = [];
+      if (lflag & TTY_LFLAG_ECHO) {
+        if (lflag & TTY_LFLAG_ECHOCTL)
+          ttyEcho(`^${String.fromCharCode(value ^ 0x40)}\r\n`);
+        else ttyEcho(String.fromCharCode(value));
+      }
+      return;
+    }
+    if ((lflag & TTY_LFLAG_IEXTEN) && matchesControl(TTY_CC_VREPRINT)) {
+      if (lflag & TTY_LFLAG_ECHO) {
+        ttyEcho('\r\n');
+        for (const item of tty.line) ttyEchoByte(termios, item);
+      }
+      return;
+    }
+    tty.line.push(value);
+    ttyEchoByte(termios, value);
+  };
+  const readTty = (length: number): number[] => {
+    if (!stdinIndex || !stdinBytes) return [];
+    const tty = current.tty;
+    if (!(tty.termios.lflag & TTY_LFLAG_ICANON)) {
+      const first = readRawByte(true);
+      if (first === null) return [];
+      const values = [first];
+      if (tty.termios.lflag & TTY_LFLAG_ECHO) ttyEchoByte(tty.termios, first);
+      while (values.length < length) {
+        const next = readRawByte(false);
+        if (next === null) break;
+        values.push(next);
+        if (tty.termios.lflag & TTY_LFLAG_ECHO) ttyEchoByte(tty.termios, next);
+      }
+      return values;
+    }
+    while (tty.pending.length === 0) {
+      if (tty.emptyRead) {
+        tty.emptyRead = false;
+        return [];
+      }
+      const value = readRawByte(true);
+      if (value === null) return [];
+      ttyProcessCanonicalByte(tty, value);
+    }
+    return tty.pending.splice(0, Math.min(length, tty.pending.length));
   };
 
   const state = () => new DataView(memory.buffer, STATE);
@@ -305,19 +558,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   const readToBuffer = (description, address, length) => {
     if (description.kind === 'stdin') {
       if (!stdinIndex) return { length: 0 };
-      let head = Atomics.load(stdinIndex, 0) >>> 0;
-      let tail = Atomics.load(stdinIndex, 1) >>> 0;
-      while (head === tail) {
-        Atomics.wait(stdinIndex, 1, tail | 0);
-        head = Atomics.load(stdinIndex, 0) >>> 0;
-        tail = Atomics.load(stdinIndex, 1) >>> 0;
-      }
-      const count = Math.min(length, (tail - head) >>> 0);
-      for (let i = 0; i < count; i++)
-        store(address + BigInt(i), 1, BigInt(stdinBytes[(head + i) % INPUT_CAPACITY]));
-      Atomics.store(stdinIndex, 0, (head + count) | 0);
-      Atomics.notify(stdinIndex, 0);
-      return { length: count };
+      const values = readTty(length);
+      for (let i = 0; i < values.length; i++)
+        store(address + BigInt(i), 1, BigInt(values[i]));
+      return { length: values.length };
     }
     if (description.kind !== 'node') return { error: -9 };
     if (description.node.type === 'file' && !description.node.loaded) {
@@ -450,9 +694,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
           let revents = 0;
           if (!description) revents = 0x20; // POLLNVAL
           else if (description.kind === 'stdin') {
-            const available = stdinIndex &&
-              (Atomics.load(stdinIndex, 1) - Atomics.load(stdinIndex, 0)) >>> 0;
-            if ((events & 1) && available) revents |= 1; // POLLIN
+            if ((events & 1) && ttyInputAvailable()) revents |= 1; // POLLIN
           } else if (description.kind === 'stdout' || description.kind === 'stderr') {
             if (events & 4) revents |= 4; // POLLOUT
           } else if (description.kind === 'node') {
@@ -877,22 +1119,23 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (nr === 218n) return BigInt(current.pid); // set_tid_address
     if (nr === 16n) { // ioctl: standard streams are backed by the browser terminal
       const fd = signed32(a), request = Number(b);
-      if (fd < 0 || fd > 2 || !current.fds.has(fd)) return -25n;
+      const description = current.fds.get(fd);
+      if (!description || description.kind === 'node') return -25n; // -ENOTTY
+      const tty = current.tty;
       if (request === 0x5401) { // TCGETS
-        for (let offset = 0; offset < 60; offset += 4) store(c + BigInt(offset), 4, 0n);
-        store(c, 4, 0x500n); // ICRNL | IXON
-        store(c + 4n, 4, 0x5n); // OPOST | ONLCR
-        store(c + 8n, 4, 0xbfn); // B38400 | CS8 | CREAD
-        store(c + 12n, 4, 0x8003n); // canonical input and signals; the terminal handles echo
-        const controlChars = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0];
-        controlChars.forEach((value, index) =>
-          store(c + 17n + BigInt(index), 1, BigInt(value)));
-        store(c + 52n, 4, 38400n);
-        store(c + 56n, 4, 38400n);
+        writeTermios(c, tty.termios);
         return 0n;
       }
-      if (request === 0x5402 || request === 0x5403 || request === 0x5404)
-        return 0n; // TCSETS, TCSETSW, TCSETSF
+      if (request === 0x5402 || request === 0x5403 || request === 0x5404) { // TCSETS, TCSETSW, TCSETSF
+        readTermios(c, tty.termios);
+        if (request === 0x5404) {
+          tty.line = [];
+          tty.pending = [];
+          tty.emptyRead = false;
+          tty.quoteNext = false;
+        }
+        return 0n;
+      }
       if (request === 0x540f) { // TIOCGPGRP
         store(c, 4, BigInt(current.processGroup));
         return 0n;
@@ -910,9 +1153,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       }
       if (request === 0x5414) return 0n; // TIOCSWINSZ
       if (request === 0x541b) { // FIONREAD
-        const available = stdinIndex
-          ? (Atomics.load(stdinIndex, 1) - Atomics.load(stdinIndex, 0)) >>> 0 : 0;
-        store(c, 4, BigInt(available));
+        store(c, 4, BigInt(ttyInputAvailable()));
         return 0n;
       }
       return -25n; // -ENOTTY
@@ -1079,6 +1320,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         slot = 1;
         loadImage();
         initializeStack(imageEntry, error.argv, error.env);
+        processHooks.onExec?.(applicationName(error.imageId, error.argv));
         pc = imageEntry;
       }
     }
@@ -1099,6 +1341,13 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         pages: new Map([...current.pages].map(([index, bytes]) => [index, bytes.slice()])),
         signalActions: new Map(current.signalActions),
         fds: new Map(current.fds),
+        tty: {
+          termios: { ...current.tty.termios, cc: [...current.tty.termios.cc] },
+          line: [...current.tty.line],
+          pending: [...current.tty.pending],
+          emptyRead: current.tty.emptyRead,
+          quoteNext: current.tty.quoteNext,
+        },
         children: new Map(),
         childSignal: new SharedArrayBuffer(4),
         exited: false,
@@ -1251,10 +1500,12 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         current.pages = new Map(snapshot.process.pages);
         filesystem.restore(snapshot.filesystem);
         new Uint8Array(memory.buffer, STATE, STATE_SIZE).set(snapshot.registers);
+        processHooks.onExec?.(applicationName(current.imageId, current.argv));
         return executeProcess(snapshot.startPc, true);
       }
       loadImage();
       initializeStack(entry, argv, env);
+      processHooks.onExec?.(applicationName(current.imageId, current.argv));
       return executeProcess(entry);
     },
   };

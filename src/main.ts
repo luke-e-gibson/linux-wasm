@@ -37,6 +37,8 @@ function renderStatus(snapshot: TranspileSnapshot) {
     transpileStatusElement.textContent = snapshot.message || 'Loading...';
   } else if (snapshot.phase === 'active') {
     transpileStatusElement.textContent = snapshot.message ? `Active — ${snapshot.message}` : 'Active';
+  } else if (snapshot.phase === 'executing') {
+    transpileStatusElement.textContent = snapshot.message ? `Executing — ${snapshot.message}` : 'Executing';
   } else {
     transpileStatusElement.textContent = snapshot.message ? `Idle — ${snapshot.message}` : 'Idle';
   }
@@ -49,7 +51,10 @@ clearCacheButton.addEventListener('click', async () => {
   try {
     await Promise.all([clearFunctionCache(), clearPrecompiledCache()]);
     window.dispatchEvent(new Event('function-cache-cleared'));
-    term.write('\r\nCompiled function cache cleared.\r\n');
+    term.write('\r\nCompiled function cache cleared. Restarting in 1 second...\r\n');
+    setTimeout(() => {
+      window.location.reload();
+    }, 1000);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     term.write(`\r\nFailed to clear compiled function cache: ${message}\r\n`);
@@ -65,8 +70,8 @@ fitAddon.fit();
 
 //Load the busybox binary, the list of applets, and the disk image in parallel
 const [elf, appletList, disk] = await Promise.all([
-  fetch('/busybox').then((response) => {
-    if (!response.ok) throw new Error(`busybox: HTTP ${response.status}`);
+  fetch('/busybox.elf').then((response) => {
+    if (!response.ok) throw new Error(`busybox.elf: HTTP ${response.status}`);
     return response.arrayBuffer();
   }),
   fetch('/busybox-applets').then((response) => {
@@ -79,27 +84,12 @@ const [elf, appletList, disk] = await Promise.all([
   }),
 ]);
 
-// Start the ELF binary in an interactive shell, and connect the terminal to it
+// Start the ELF binary in an interactive shell, and connect the terminal to it.
+// Send every key, including control characters and tab, straight through to
+// the guest so BusyBox line editing and shell completion work.
 const status = await runElf(elf, (t) => term.write(t), ['sh', '-i'], (writeInput) => {
-  let line = '';
   return term.onData((data) => {
-    let echo = '';
-    for (const char of data.replace(/\r\n/g, '\r')) {
-      if (char === '\x7f' || char === '\b') {
-        if (line) {
-          line = Array.from(line).slice(0, -1).join('');
-          echo += '\b \b';
-        }
-      } else if (char === '\r' || char === '\n') {
-        writeInput(`${line}\n`);
-        line = '';
-        echo += '\r\n';
-      } else {
-        line += char;
-        echo += char;
-      }
-    }
-    if (echo) term.write(echo);
+    writeInput(data);
   });
 }, {
   HOME: '/ksdjfgh',

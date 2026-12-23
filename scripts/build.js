@@ -68,7 +68,8 @@ console.log();
 for (const [dir, sources] of Object.entries(files)) {
   mkdirSync(join(root, dir), { recursive: true });
   for (const src of sources) {
-    const name = src.split(/[\\/]/).pop();
+    const baseName = src.split(/[\\/]/).pop();
+    const name = dir === 'public' ? `${baseName}.elf` : baseName;
     copyFileSync(src, join(root, dir, name));
     console.log(`${dir}/${name}`);
   }

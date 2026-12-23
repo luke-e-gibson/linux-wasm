@@ -1,15 +1,19 @@
 # linux-wasm
 
+
 linux-wasm is a browser-based Linux environment. It runs static ELF executables
 through the Remill WebAssembly lifter and supports BusyBox, Lua, and the
 included test executables.
 
+A precompiled demo is available here: [Demo](https://wlinux.lukegibson.dev), this does not seem to work on firefox at the moment please we a chromium based web browser
+
 ## Prerequisites
 
 - Node.js 22.6+ and pnpm
-- Docker Desktop configured for Linux containers
+- Docker
 - Internet access for the first native asset build
 - At least 16 GB of memory is recommended for building Remill
+- At least 12gb of space
 
 Install the Vite dependencies:
 
@@ -79,8 +83,8 @@ pnpm build-remill
 Precompile a static executable to reduce browser-side compilation time:
 
 ```powershell
-pnpm precompile public/busybox -o public
-pnpm precompile public/lua -o public
+pnpm precompile public/busybox.elf -o public
+pnpm precompile public/lua.elf -o public
 ```
 
 The command writes a `.precache` bundle and updates `public/disk.json`. Use

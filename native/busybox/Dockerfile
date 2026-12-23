@@ -24,5 +24,5 @@ RUN make defconfig \
 
 FROM scratch
 # The unstripped binary keeps function names for the compile log.
-COPY --from=build /busybox-1.36.1/busybox_unstripped /busybox
+COPY --from=build /busybox-1.36.1/busybox_unstripped /busybox.elf
 COPY --from=build /busybox-applets /busybox-applets

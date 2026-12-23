@@ -52,6 +52,7 @@ self.onmessage = ({ data }) => {
     const status = createGuest(segments, translate, out, phdr, argv, stdinBuffer, env,
         applets, {
           fork, filesystemBuffer, loadFile, diskManifest: disk, precompiledBases: data.precompiledBases,
+          onExec: (application) => self.postMessage({ type: 'executing', application }),
         }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });
   } catch (e) {

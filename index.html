@@ -36,7 +36,7 @@
 
     header,
     main,
-    body > p {
+    body>p {
       max-width: 960px;
       margin: 0 auto 20px;
     }
@@ -94,7 +94,7 @@
       min-height: 320px;
     }
 
-    body > p {
+    body>p {
       line-height: 1.8;
     }
 
@@ -135,9 +135,11 @@
     <p>A project aimed to run linux applications in the web browser with transpilation and system call emulation.</p>
     <p>We use <a href="https://github.com/lifting-bits/remill">Remill</a> for decompilation and lifting of x86-64 code
       to LLVM IR and <a href="https://llvm.org/">LLVM and LLD</a> for optimization and code generation with a mixture on
-      the fly and with optional precompilation for faster startup times.</p>
+      the fly and with optional precompilation for faster startup times. A subset of the linux system calls is supported
+      including file I/O, process management. Some apps will work with the minimal set of syscalls while others may crash.</p>
     <p>This project so far can run <a href="https://busybox.net/">busybox</a> shell and provided tools and launch simple
-      provided programs. Currently, it provides the lua interpreter. This example also uses precompilation for faster startup times.</p>
+      provided programs. Currently, it provides the lua interpreter. This example also uses precompilation for faster
+      startup times.</p>
   </header>
 
   <main id="terminal-container">

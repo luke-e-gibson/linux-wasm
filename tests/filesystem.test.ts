@@ -46,15 +46,15 @@ test('adds manifest files lazily without fetching their contents', () => {
       'bin/hello': {
         type: 'file',
         mode: 0o755,
-        contents: { type: 'fetch', url: '/hello' },
-        precached: { url: '/hello.precache', hash: 'a'.repeat(64) },
+        contents: { type: 'fetch', url: '/hello.elf' },
+        precached: { url: '/hello.elf.precache', hash: 'a'.repeat(64) },
       },
     },
   });
   const node = fs.get('/bin/hello');
   assert.equal(node.loaded, false);
   assert.equal(node.data, null);
-  assert.equal(node.lazyURL, '/hello');
+  assert.equal(node.lazyURL, '/hello.elf');
   assert.equal(node.mode & 0o777, 0o755);
 });
 

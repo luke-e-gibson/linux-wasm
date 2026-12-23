@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 
 import { runElf } from './runtime/runner.ts';
+import type { TranspileSnapshot, TranspileStats } from './runtime/status.ts';
 import { clearFunctionCache } from './cache/function-cache.ts';
 import { clearPrecompiledCache } from './cache/precompiled-cache.ts';
 
@@ -10,6 +11,37 @@ const term = new Terminal({
   convertEol: true,
 });
 term.open(document.getElementById('terminal')!);
+
+const transpileStatusElement = document.getElementById('transpile-status')!;
+const statsElement = document.getElementById('stats')!;
+
+function formatDuration(milliseconds: number) {
+  if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
+  return `${(milliseconds / 1000).toFixed(1)} s`;
+}
+
+function renderStats(stats: TranspileStats) {
+  statsElement.textContent = [
+    `precompiled: ${stats.precompiledAvailable} loaded`,
+    `precompiled hits: ${stats.precompiledHits}`,
+    `cache hits: ${stats.cacheHits}`,
+    `on demand: ${stats.onDemandCompiled}`,
+    `compile time: ${formatDuration(stats.compileMs)}`,
+    `translations: ${stats.translations}`,
+    `processes: ${stats.processes}`,
+  ].join(' · ');
+}
+
+function renderStatus(snapshot: TranspileSnapshot) {
+  if (snapshot.phase === 'loading') {
+    transpileStatusElement.textContent = snapshot.message || 'Loading...';
+  } else if (snapshot.phase === 'active') {
+    transpileStatusElement.textContent = snapshot.message ? `Active — ${snapshot.message}` : 'Active';
+  } else {
+    transpileStatusElement.textContent = snapshot.message ? `Idle — ${snapshot.message}` : 'Idle';
+  }
+  renderStats(snapshot.stats);
+}
 
 const clearCacheButton = document.getElementById('clear-cache') as HTMLButtonElement;
 clearCacheButton.addEventListener('click', async () => {
@@ -79,5 +111,5 @@ const status = await runElf(elf, (t) => term.write(t), ['sh', '-i'], (writeInput
   SHELL: '/bin/sh',
   TERM: 'xterm-256color',
   USER: 'root',
-}, appletList.trim().split('\n'), disk);
+}, appletList.trim().split('\n'), disk, renderStatus);
 console.log('exit', status);

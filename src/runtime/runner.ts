@@ -5,6 +5,7 @@ import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.ts';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
 import { binaryFingerprint, functionCacheKey, openFunctionCache } from '../cache/function-cache.ts';
 import { loadPrecompiledBundle, precompiledFunction } from '../cache/precompiled-cache.ts';
+import { TranspileStatus, type TranspileSnapshot } from './status.ts';
 
 const PRECOMPILED_BASES_CAPACITY = 4 << 20;
 
@@ -44,6 +45,7 @@ function functionRange(ranges, pc) {
 /** Function names and address ranges from the ELF symbol table. */
 export function symbols(v) {
   const names = new Map();
+  const sources = new Map();
   const ranges = [];
   const u64 = (o) => Number(v.getBigUint64(o, true));
   const section = (i) => u64(40) + i * v.getUint16(58, true);
@@ -51,19 +53,44 @@ export function symbols(v) {
     const s = section(i);
     if (v.getUint32(s + 4, true) !== 2) continue; // SHT_SYMTAB
     const strings = u64(section(v.getUint32(s + 40, true)) + 24);
+    let currentFile = '';
     for (let p = u64(s + 24); p < u64(s + 24) + u64(s + 32); p += 24) {
-      if ((v.getUint8(p + 4) & 15) !== 2) continue; // STT_FUNC
+      const info = v.getUint8(p + 4);
+      const type = info & 15;
+      if (type !== 2 && type !== 4) continue; // STT_FUNC, STT_FILE
       let name = '';
       for (let o = strings + v.getUint32(p, true); v.getUint8(o); o++)
         name += String.fromCharCode(v.getUint8(o));
+      if (type === 4) {
+        currentFile = name;
+        continue;
+      }
       const start = v.getBigUint64(p + 8, true);
       const size = v.getBigUint64(p + 16, true);
       names.set(start, name);
-      if (size > 0n) ranges.push({ start, end: start + size });
+      const source = (info >> 4) === 0 && currentFile ? currentFile : '';
+      if (source) sources.set(start, source);
+      if (size > 0n) {
+        ranges.push({ start, end: start + size, name, source });
+      }
     }
   }
   ranges.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
-  return { names, ranges };
+  return { names, sources, ranges };
+}
+
+/** Human-readable name and location for a guest address in an image. */
+function describeFunction(image, imageId, pc) {
+  const exact = image.symbols.names.get(pc);
+  const range = exact ? null : functionRange(image.symbols.ranges, pc);
+  const name = exact || range?.name;
+  const offset = !exact && range ? pc - range.start : 0n;
+  const location = name
+    ? `${name}${offset > 0n ? `+0x${offset.toString(16)}` : ''}`
+    : `sub_${pc.toString(16)}`;
+  const source = image.symbols.sources?.get(pc) || range?.source;
+  const details = [`0x${pc.toString(16)}`, source, imageId].filter(Boolean).join(', ');
+  return `${location} (${details})`;
 }
 
 type DiskEntry = {
@@ -75,26 +102,69 @@ function precacheEntry(disk: { files?: Record<string, DiskEntry> } | null, url: 
   return Object.values(disk?.files ?? {}).find((entry) => entry?.contents?.url === url);
 }
 
-function preloadProgress(loaded, total) {
-  const progress = total ? `${Math.floor(loaded * 100 / total)}%` : `${loaded} bytes`;
-  console.info(`Downloading precompiled functions: ${progress}`);
+function formatBytes(bytes: number) {
+  if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
+  if (bytes >= 1 << 10) return `${(bytes / (1 << 10)).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function preloadProgress(loaded: number, total: number | null) {
+  if (total) {
+    const percent = Math.min(100, Math.floor(loaded * 100 / total));
+    return `Downloading precompiled functions: ${percent}% (${formatBytes(loaded)} / ${formatBytes(total)})`;
+  }
+  return `Downloading precompiled functions: ${formatBytes(loaded)}`;
 }
 
 /** Run an ELF with precached modules and lazy on-demand translation. */
 export async function runElf(buf, out = console.log, argv = ['program'], attachInput = null,
-  env = {}, applets = [], disk: { files?: Record<string, DiskEntry> } | null = null) {
+  env = {}, applets = [], disk: { files?: Record<string, DiskEntry> } | null = null,
+  onStatus: (snapshot: TranspileSnapshot) => void = () => {}) {
   if (!crossOriginIsolated) throw new Error('set the COOP and COEP headers in vite.config');
+  const status = new TranspileStatus(onStatus);
+  status.setLoading();
   const image = loadElf(buf);
   const { entry, code, segments, phdr } = image;
   const v = new DataView(buf);
   const initialSymbols = symbols(v);
   const initialFingerprint = binaryFingerprint(buf);
-  const initialPrecached = await loadPrecompiledBundle(
-    precacheEntry(disk, '/busybox')?.precached, await initialFingerprint,
-    (loaded, totalBytes) => preloadProgress(loaded, totalBytes),
-    (warning) => out(`Warning: ${warning}\n`));
-  if (initialPrecached)
-    console.info(`Loaded ${initialPrecached.functions.size} precompiled functions.`);
+  let precompiledAvailable = 0;
+  const loadPrecached = async (spec: any, binaryHash: string | Promise<string>,
+    subject = '') => {
+    if (spec === null || spec === undefined) return null;
+    const activity = status.begin('Downloading precompiled functions...');
+    let lastLogged = '';
+    let bundle;
+    try {
+      bundle = await loadPrecompiledBundle(
+        spec, await binaryHash,
+        (loaded, totalBytes) => {
+          const message = preloadProgress(loaded, totalBytes);
+          status.update(activity, message);
+          if (message !== lastLogged) {
+            lastLogged = message;
+            console.info(message);
+          }
+        },
+        (warning) => out(`Warning: ${warning}\n`));
+    } catch (error) {
+      status.end(activity, 'Precompiled functions unavailable');
+      throw error;
+    }
+    if (bundle) {
+      precompiledAvailable += bundle.functions.size;
+      const message = `Loaded ${bundle.functions.size} precompiled functions${subject ? ` for ${subject}` : ''}`;
+      console.info(`${message}.`);
+      status.setStats({ precompiledAvailable });
+      status.end(activity, message);
+    } else {
+      status.end(activity, 'Precompiled functions unavailable');
+    }
+    return bundle;
+  };
+  const initialPrecached = await loadPrecached(
+    precacheEntry(disk, '/busybox')?.precached, initialFingerprint);
+  if (status.snapshot().phase === 'loading') status.setIdle('Ready');
   const images = new Map([['/busybox', {
     code,
     fingerprint: initialFingerprint,
@@ -123,6 +193,15 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
   const filesystemBuffer = new SharedArrayBuffer(8 + FILESYSTEM_BUFFER_CAPACITY);
   return new Promise((resolve, reject) => {
     const workers = new Map();
+    const updateStats = () => status.setStats({
+      precompiledAvailable,
+      precompiledHits: precompiledCount,
+      cacheHits: cachedCount,
+      onDemandCompiled: compiledCount,
+      compileMs: total,
+      translations: compiledCount + cachedCount + precompiledCount,
+      processes: workers.size,
+    });
     const maxProcesses = 16;
     let nextPid = 2;
     let rootWorker;
@@ -144,10 +223,10 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
       fn(value);
       cleanupWhenIdle();
     };
-    const markProcessExited = (context, status) => {
+    const markProcessExited = (context, exitStatus) => {
       if (context.processControl) {
         const control = new Int32Array(context.processControl);
-        Atomics.store(control, 1, status);
+        Atomics.store(control, 1, exitStatus);
         Atomics.store(control, 0, 1);
         Atomics.notify(control, 0);
         if (context.parentSignal) {
@@ -156,7 +235,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
           Atomics.notify(signal, 0);
         }
       }
-      workers.delete(context.worker);
+      if (workers.delete(context.worker)) updateStats();
       context.worker.terminate();
       cleanupWhenIdle();
     };
@@ -166,11 +245,15 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
       const worker = new Worker(new URL('./guest-worker.ts', import.meta.url), { type: 'module' });
       const context = { worker, pid, ctrl, shared, processControl, parentSignal };
       workers.set(worker, context);
+      updateStats();
       if (pid === 1) rootWorker = worker;
       worker.onerror = (event) => {
         out(`Process ${pid} worker error: ${event.message}\n`);
         markProcessExited(context, 127);
-        if (worker === rootWorker) finishRoot(reject, new Error(event.message));
+        if (worker === rootWorker) {
+          status.finish(`Worker error: ${event.message}`);
+          finishRoot(reject, new Error(event.message));
+        }
       };
       worker.onmessage = async ({ data }) => {
         if (data.type === 'out') {
@@ -179,6 +262,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
         }
         if (data.type === 'load-file') {
           const responseControl = new Int32Array(data.response, 0, 4);
+          const activity = status.begin(`Loading ${data.path}...`);
           let errno = 5;
           let precompiledBases = [];
           try {
@@ -189,12 +273,14 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
             }
             let bytes = loadedFiles.get(data.url);
             if (!bytes) {
+              status.update(activity, `Downloading ${data.path}...`);
               const response = await fetch(data.url);
               if (!response.ok) {
                 errno = response.status === 404 ? 2 : 5;
                 throw new Error(`${data.url}: HTTP ${response.status}`);
               }
               bytes = new Uint8Array(await response.arrayBuffer());
+              status.update(activity, `Loading ${data.path}...`);
             }
             if (bytes.length > MAX_LAZY_FILE_SIZE) {
               errno = 27;
@@ -207,13 +293,8 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
                   bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
                 const executable = loadElf(executableBuffer);
                 const fingerprint = binaryFingerprint(executableBuffer);
-                const precached = await loadPrecompiledBundle(
-                  precacheEntry(disk, data.url)?.precached, await fingerprint,
-                  (loaded, totalBytes) => preloadProgress(loaded, totalBytes),
-                  (warning) => out(`Warning: ${warning}\n`));
-                if (precached)
-                  console.info(
-                    `Loaded ${precached.functions.size} precompiled functions for ${data.path}.`);
+                const precached = await loadPrecached(
+                  precacheEntry(disk, data.url)?.precached, fingerprint, data.path);
                 precompiledBases = precached
                   ? [...precached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
                   : [];
@@ -242,11 +323,13 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
               .set(metadata);
             Atomics.store(responseControl, 3, metadata.length);
             Atomics.store(responseControl, 0, 1);
+            status.end(activity, `Loaded ${data.path}`);
           } catch (error) {
             out(`Unable to load ${data.path}: ${error.message}\n`);
             Atomics.store(responseControl, 1, 0);
             Atomics.store(responseControl, 2, errno);
             Atomics.store(responseControl, 0, 2);
+            status.end(activity, `Failed to load ${data.path}`);
           }
           Atomics.notify(responseControl, 0);
           return;
@@ -279,65 +362,85 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
           markProcessExited(context, data.status);
           if (worker === rootWorker) {
             console.log(`Compiled ${compiledCount} functions, reused ${cachedCount} cached and ${precompiledCount} precompiled functions in ${(total / 1000).toFixed(1)}s`);
+            status.finish(`Exited with status ${data.status}`);
             finishRoot(resolve, data.status);
           }
           return;
         }
         if (data.type === 'error') {
           markProcessExited(context, 127);
-          if (worker === rootWorker) finishRoot(reject, new Error(data.message));
-          else out(`Child process ${pid} failed: ${data.message}\n`);
+          if (worker === rootWorker) {
+            status.finish('Guest error');
+            finishRoot(reject, new Error(data.message));
+          } else out(`Child process ${pid} failed: ${data.message}\n`);
           return;
         }
         try {
           // The total isn't known up front: functions are found as they're called.
           const targetImage = images.get(data.imageId);
           if (!targetImage) throw new Error(`no loaded executable image ${data.imageId}`);
-          const label = `${targetImage.symbols.names.get(data.pc) ??
-            (data.imageId === '/busybox' ? 'function' : data.imageId)} (0x${data.pc.toString(16)})`;
-          const imageFingerprint = await targetImage.fingerprint;
-          if (!functionCache && !cacheDisabled) {
-            const ready = await getCacheReady();
-            if (ready) functionCache = ready;
-            else cacheDisabled = true;
-          }
-          const key = functionCacheKey(imageFingerprint, data.pc, data.base);
-          let wasm = null;
-          const precached = precompiledFunction(targetImage.precached, data.pc);
-          if (precached) {
-            if (data.base !== precached.memoryBase)
-              throw new Error(`precompiled memory base mismatch at 0x${data.pc.toString(16)}`);
-            wasm = precached.bytes;
-            precompiledCount++;
-          }
-          if (functionCache && !cacheDisabled) {
-            if (!wasm) {
-              try {
-                wasm = await functionCache.get(key);
-              } catch (error) {
-                cacheDisabled = true;
-                out(`Function cache read failed: ${error.message}\n`);
-              }
+          const label = describeFunction(targetImage, data.imageId, data.pc);
+          const activity = status.begin(`Translating ${label}...`);
+          let outcome = `Translated ${label}`;
+          try {
+            const imageFingerprint = await targetImage.fingerprint;
+            if (!functionCache && !cacheDisabled) {
+              const ready = await getCacheReady();
+              if (ready) functionCache = ready;
+              else cacheDisabled = true;
             }
-          }
-          if (wasm && !precached) cachedCount++;
-          else if (!wasm) {
-            const started = performance.now();
-            wasm = await translate(targetImage.code, data.pc, data.base, targetImage.symbols.ranges);
-            total += performance.now() - started;
-            console.log(`Compiled ${compiledCount++}/${targetImage.symbols.names.size}: ${label}`);
+            const key = functionCacheKey(imageFingerprint, data.pc, data.base);
+            let wasm = null;
+            const precached = precompiledFunction(targetImage.precached, data.pc);
+            if (precached) {
+              if (data.base !== precached.memoryBase)
+                throw new Error(`precompiled memory base mismatch at 0x${data.pc.toString(16)}`);
+              wasm = precached.bytes;
+              precompiledCount++;
+              outcome = `Precompiled: ${label}`;
+            }
             if (functionCache && !cacheDisabled) {
-              try {
-                await functionCache.put(key, wasm);
-              } catch (error) {
-                cacheDisabled = true;
-                out(`Function cache write failed: ${error.message}\n`);
+              if (!wasm) {
+                status.update(activity, `Reading cached ${label}...`);
+                try {
+                  wasm = await functionCache.get(key);
+                } catch (error) {
+                  cacheDisabled = true;
+                  out(`Function cache read failed: ${error.message}\n`);
+                }
               }
             }
+            if (wasm && !precached) {
+              cachedCount++;
+              outcome = `Cached: ${label}`;
+            } else if (!wasm) {
+              status.update(activity, `Compiling ${label}...`);
+              const started = performance.now();
+              wasm = await translate(targetImage.code, data.pc, data.base, targetImage.symbols.ranges);
+              total += performance.now() - started;
+              compiledCount++;
+              outcome = `Compiled ${compiledCount} on demand: ${label}`;
+              console.log(outcome);
+              updateStats();
+              if (functionCache && !cacheDisabled) {
+                try {
+                  await functionCache.put(key, wasm);
+                } catch (error) {
+                  cacheDisabled = true;
+                  out(`Function cache write failed: ${error.message}\n`);
+                }
+              }
+            }
+            updateStats();
+            context.shared.set(wasm);
+            context.ctrl[1] = wasm.length;
+            Atomics.store(context.ctrl, 0, 1);
+          } catch (error) {
+            outcome = `Failed to translate ${label}`;
+            throw error;
+          } finally {
+            status.end(activity, outcome);
           }
-          context.shared.set(wasm);
-          context.ctrl[1] = wasm.length;
-          Atomics.store(context.ctrl, 0, 1);
         } catch (e) {
           console.error(e);
           Atomics.store(context.ctrl, 0, 2);

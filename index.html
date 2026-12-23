@@ -1,14 +1,159 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>linux-wasm</title>
-  </head>
-  <body>
-    <button id="clear-cache" type="button">Clear compiled function cache</button>
+
+<head>
+  <meta charset="UTF-8" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>linux-wasm</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #1e1e1e;
+      --text: #d4d4d4;
+      --heading: #ffffff;
+      --link: #6cb6ff;
+      --button-bg: #2d2d2d;
+      --button-hover: #3a3a3a;
+      --border: #444444;
+      --code-bg: #2a2a2a;
+      --code-text: #d4d4d4;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--text);
+      background: var(--bg);
+    }
+
+    header,
+    main,
+    body > p {
+      max-width: 960px;
+      margin: 0 auto 20px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 32px;
+      color: var(--heading);
+    }
+
+    header p {
+      margin: 8px 0;
+    }
+
+    a {
+      color: var(--link);
+    }
+
+    a:hover {
+      text-decoration: none;
+    }
+
+    #terminal-container {
+      padding: 12px;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .controls button {
+      padding: 6px 12px;
+      font: inherit;
+      color: var(--text);
+      background: var(--button-bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    .controls button:hover:not(:disabled) {
+      background: var(--button-hover);
+    }
+
+    .controls button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    #terminal {
+      height: 60vh;
+      min-height: 320px;
+    }
+
+    body > p {
+      line-height: 1.8;
+    }
+
+    #transpile-status,
+    #stats {
+      display: inline-block;
+      max-width: 100%;
+      padding: 2px 6px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      color: var(--code-text);
+      background: var(--code-bg);
+      border-radius: 3px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    @media (max-width: 640px) {
+      body {
+        padding: 16px;
+      }
+
+      h1 {
+        font-size: 26px;
+      }
+
+      #terminal {
+        height: 50vh;
+      }
+    }
+  </style>
+</head>
+
+<body>
+
+  <header>
+    <h1>Linux In Wasm</h1>
+    <p>A project aimed to run linux applications in the web browser with transpilation and system call emulation.</p>
+    <p>We use <a href="https://github.com/lifting-bits/remill">Remill</a> for decompilation and lifting of x86-64 code
+      to LLVM IR and <a href="https://llvm.org/">LLVM and LLD</a> for optimization and code generation with a mixture on
+      the fly and with optional precompilation for faster startup times.</p>
+    <p>This project so far can run <a href="https://busybox.net/">busybox</a> shell and provided tools and launch simple
+      provided programs. Currently, it provides the lua interpreter. This example also uses precompilation for faster startup times.</p>
+  </header>
+
+  <main id="terminal-container">
+    <div class="controls">
+      <button id="clear-cache" type="button">Clear compiled function cache</button>
+    </div>
     <div id="terminal"></div>
-    <script type="module" src="/src/main.ts"></script>
-  </body>
+  </main>
+
+  <p>
+    Status: <code id="transpile-status">Loading...</code> <br>
+    Stats:
+    <code id="stats"></code>
+  </p>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+
 </html>

@@ -5,20 +5,39 @@ import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.js';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.js';
 import { binaryFingerprint, functionCacheKey, openFunctionCache } from './function-cache.js';
 
-async function translate(code, pc, base) {
+async function translate(code, pc, base, ranges) {
   // Lift from a window around pc. Calls that leave it become imports.
   const at = Number(pc - code.addr);
   if (at < 0 || at >= code.bytes.length) throw new Error(`0x${pc.toString(16)} is not code`);
-  const start = Math.max(0, at - 4096);
-  const bytes = code.bytes.subarray(start, at + 16384);
+  let start = Math.max(0, at - 4096);
+  let end = Math.min(code.bytes.length, at + 16384);
+  const range = functionRange(ranges, pc);
+  if (range) {
+    start = Math.max(start, Number(range.start - code.addr));
+    end = Math.min(end, Number(range.end - code.addr));
+  }
+  const bytes = code.bytes.subarray(start, end);
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   const ir = await lift(hex, Number(code.addr) + start, Number(pc));
   return compile(ir, `sub_${pc.toString(16)}`, base);
 }
 
+function functionRange(ranges, pc) {
+  let low = 0, high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle].start <= pc) low = middle + 1;
+    else high = middle;
+  }
+  for (let i = low - 1; i >= 0; i--)
+    if (pc < ranges[i].end) return ranges[i];
+  return null;
+}
+
 /** Function names from the symbol table, for the log (empty if stripped). */
 function symbols(v) {
   const names = new Map();
+  const ranges = [];
   const u64 = (o) => Number(v.getBigUint64(o, true));
   const section = (i) => u64(40) + i * v.getUint16(58, true);
   for (let i = 0; i < v.getUint16(60, true); i++) {
@@ -30,10 +49,14 @@ function symbols(v) {
       let name = '';
       for (let o = strings + v.getUint32(p, true); v.getUint8(o); o++)
         name += String.fromCharCode(v.getUint8(o));
-      names.set(v.getBigUint64(p + 8, true), name);
+      const start = v.getBigUint64(p + 8, true);
+      const size = v.getBigUint64(p + 16, true);
+      names.set(start, name);
+      if (size > 0n) ranges.push({ start, end: start + size });
     }
   }
-  return names;
+  ranges.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+  return { names, ranges };
 }
 
 /** Run an ELF, translating each function the first time it is called. */
@@ -42,9 +65,12 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
   if (!crossOriginIsolated) throw new Error('set the COOP and COEP headers in vite.config');
   const image = loadElf(buf);
   const { entry, code, segments, phdr } = image;
+  const v = new DataView(buf);
+  const initialSymbols = symbols(v);
   const images = new Map([['/busybox', {
     code,
     fingerprint: binaryFingerprint(buf),
+    symbols: initialSymbols,
   }]]);
   const lazyFiles = new Map();
   for (const [path, file] of Object.entries(disk?.files ?? {})) {
@@ -61,8 +87,6 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
     }
     return cacheReady;
   };
-  const v = new DataView(buf);
-  const names = symbols(v);
   let compiledCount = 0, cachedCount = 0, total = 0;
   const loadedFiles = new Map();
   const fileHeaderSize = 12;
@@ -149,12 +173,13 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
             loadedFiles.set(data.url, bytes);
             if (data.executable) {
               try {
-                const executable = loadElf(bytes.buffer.slice(
-                  bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+                const executableBuffer = bytes.buffer.slice(
+                  bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+                const executable = loadElf(executableBuffer);
                 images.set(data.path, {
                   code: executable.code,
-                  fingerprint: binaryFingerprint(bytes.buffer.slice(
-                    bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+                  fingerprint: binaryFingerprint(executableBuffer),
+                  symbols: symbols(new DataView(executableBuffer)),
                 });
               } catch (error) {
                 errno = 8;
@@ -214,10 +239,10 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
         }
         try {
           // The total isn't known up front: functions are found as they're called.
-          const label = `${data.imageId === '/busybox'
-            ? names.get(data.pc) ?? 'function' : data.imageId} (0x${data.pc.toString(16)})`;
           const targetImage = images.get(data.imageId);
           if (!targetImage) throw new Error(`no loaded executable image ${data.imageId}`);
+          const label = `${targetImage.symbols.names.get(data.pc) ??
+            (data.imageId === '/busybox' ? 'function' : data.imageId)} (0x${data.pc.toString(16)})`;
           const imageFingerprint = await targetImage.fingerprint;
           if (!functionCache && !cacheDisabled) {
             const ready = await getCacheReady();
@@ -237,9 +262,9 @@ export function runElf(buf, out = console.log, argv = ['program'], attachInput =
           if (wasm) cachedCount++;
           else {
             const started = performance.now();
-            wasm = await translate(targetImage.code, data.pc, data.base);
+            wasm = await translate(targetImage.code, data.pc, data.base, targetImage.symbols.ranges);
             total += performance.now() - started;
-            console.log(`Compiled ${compiledCount++}/${names.size}: ${label}`);
+            console.log(`Compiled ${compiledCount++}/${targetImage.symbols.names.size}: ${label}`);
             if (functionCache && !cacheDisabled) {
               try {
                 await functionCache.put(key, wasm);

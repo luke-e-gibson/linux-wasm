@@ -6,6 +6,17 @@ const DIRECTORIES = [
 ];
 export const MAX_LAZY_FILE_SIZE = 64 << 20;
 
+function currentTimestamps() {
+  const now = Date.now();
+  const seconds = Math.floor(now / 1000);
+  const nanoseconds = (now - seconds * 1000) * 1000000;
+  return {
+    atimeSec: seconds, atimeNsec: nanoseconds,
+    mtimeSec: seconds, mtimeNsec: nanoseconds,
+    ctimeSec: seconds, ctimeNsec: nanoseconds,
+  };
+}
+
 export function normalizePath(path, cwd = '/') {
   const parts = path.startsWith('/') ? [] : cwd.split('/').filter(Boolean);
   for (const part of path.split('/')) {
@@ -87,6 +98,7 @@ export class VirtualFilesystem {
       type: 'directory',
       mode: 0o40000 | mode,
       data: null,
+      ...currentTimestamps(),
     });
   }
 
@@ -100,6 +112,7 @@ export class VirtualFilesystem {
       data: data.slice(),
       lazyURL: null,
       loaded: true,
+      ...currentTimestamps(),
     });
   }
 
@@ -112,6 +125,7 @@ export class VirtualFilesystem {
       data: null,
       lazyURL: url,
       loaded: false,
+      ...currentTimestamps(),
     });
   }
 
@@ -123,6 +137,7 @@ export class VirtualFilesystem {
       device,
       mode: 0o20666,
       data: null,
+      ...currentTimestamps(),
     });
   }
 
@@ -134,6 +149,7 @@ export class VirtualFilesystem {
       target,
       mode: 0o120777,
       data: new TextEncoder().encode(target),
+      ...currentTimestamps(),
     });
   }
 

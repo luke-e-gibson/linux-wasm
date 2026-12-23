@@ -40,6 +40,7 @@ if (!process.argv.includes('--copy-only')) {
   docker('build', ...jobs, '--target', 'artifacts', '--output', join(remill, 'dist'), remill);
   docker('build', ...jobs, '--target', 'wasm', '-t', 'remill-wasm-build', remill);
   docker('build', ...jobs, '--output', join(irc, 'dist-irc'), irc);
+  docker('build', '--output', join(root, 'lua', 'out'), join(root, 'lua'));
   for (const name of ['hello', 'ptr'])
     inContainer('gcc:14', 'gcc', '-static', '-nostdlib', '-ffreestanding', '-fno-pie',
       '-no-pie', '-O1', '-fno-stack-protector', '-mgeneral-regs-only', `${name}.c`, '-o', name);
@@ -59,7 +60,7 @@ const files = {
     join(remill, 'dist', 'share', 'remill', '22', 'semantics', 'amd64.bc'),
     join(out, 'builtins.a'),
   ],
-  public: [join(linux, 'hello'), join(linux, 'ptr')],
+  public: [join(linux, 'hello'), join(linux, 'ptr'), join(root, 'lua', 'out', 'lua')],
 };
 
 const missing = Object.values(files).flat().filter((f) => !existsSync(f));

@@ -1,7 +1,7 @@
 const DATABASE = 'linux-wasm';
 const STORE = 'compiled-functions';
 const VERSION = 1;
-const CACHE_FORMAT = 'wasm-v1';
+const CACHE_FORMAT = 'wasm-v2'; // Bump when generated compiler output changes.
 
 function openDatabase() {
   if (!globalThis.indexedDB) throw new Error('IndexedDB is unavailable');

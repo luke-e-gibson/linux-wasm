@@ -41,7 +41,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   let imageSegments = segments;
   let imagePhdr = phdr;
   const makeProcess = (pid, parentPid) => ({
-    pid, parentPid, imageId: '/busybox', pages: new Map(),
+    pid, parentPid, processGroup: pid, imageId: '/busybox', pages: new Map(),
     brk: 0x10000000n, mapped: 0x20000000n,
     signalMask: 0n, signalActions: new Map(), cwd: '/',
     fds: new Map([
@@ -74,6 +74,11 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
   const store = (a, n, v) => {
     scratch.setBigUint64(0, BigInt.asUintN(64, v), true);
     for (let i = 0; i < n; i++) poke(BigInt.asUintN(64, a + BigInt(i)), scratch.getUint8(i));
+  };
+  const ldexp = (value, exponent) => {
+    while (exponent > 1023) { value *= 2 ** 1023; exponent -= 1023; }
+    while (exponent < -1022) { value *= 2 ** -1022; exponent += 1022; }
+    return value * 2 ** exponent;
   };
 
   const state = () => new DataView(memory.buffer, STATE);
@@ -143,6 +148,33 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     const bytes = description.node.data.slice(description.offset, end);
     description.offset = end;
     return { bytes };
+  };
+  const readToBuffer = (description, address, length) => {
+    if (description.kind === 'stdin') {
+      if (!stdinIndex) return { length: 0 };
+      let head = Atomics.load(stdinIndex, 0) >>> 0;
+      let tail = Atomics.load(stdinIndex, 1) >>> 0;
+      while (head === tail) {
+        Atomics.wait(stdinIndex, 1, tail | 0);
+        head = Atomics.load(stdinIndex, 0) >>> 0;
+        tail = Atomics.load(stdinIndex, 1) >>> 0;
+      }
+      const count = Math.min(length, (tail - head) >>> 0);
+      for (let i = 0; i < count; i++)
+        store(address + BigInt(i), 1, BigInt(stdinBytes[(head + i) % INPUT_CAPACITY]));
+      Atomics.store(stdinIndex, 0, (head + count) | 0);
+      Atomics.notify(stdinIndex, 0);
+      return { length: count };
+    }
+    if (description.kind !== 'node') return { error: -9 };
+    if (description.node.type === 'file' && !description.node.loaded) {
+      const loaded = loadLazyFile(description.path, description.node);
+      if (loaded.error !== undefined) return { error: loaded.error };
+    }
+    const result = readFileDescription(description, length);
+    if (result.error !== undefined) return { error: result.error };
+    writeBytes(address, result.bytes);
+    return { length: result.bytes.length };
   };
   const writeFileDescription = (description, bytes) => {
     if (description.node.type === 'device') return { length: bytes.length };
@@ -233,7 +265,7 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     const nr = get('rax');
     const descriptor = current.fds.get(signed32(get('rdi')));
     const filesystemAccess = FILESYSTEM_SYSCALLS.has(nr) ||
-      ([0n, 1n, 20n].includes(nr) && descriptor?.kind === 'node');
+      ([0n, 1n, 19n, 20n].includes(nr) && descriptor?.kind === 'node');
     if (filesystemControl && filesystemAccess)
       return withSharedFilesystem(() => syscallUnlocked(instructionPc));
     return syscallUnlocked(instructionPc);
@@ -241,6 +273,53 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
 
   function syscallUnlocked(instructionPc) {
     const nr = get('rax'), a = get('rdi'), b = get('rsi'), c = get('rdx');
+    if (nr === 7n) { // poll
+      if (b > 1024n) return -22n;
+      const count = Number(b);
+      const scan = () => {
+        let ready = 0;
+        for (let i = 0; i < count; i++) {
+          const at = a + 8n * BigInt(i);
+          const fd = signed32(load(at, 4));
+          const events = Number(load(at + 4n, 2));
+          const description = current.fds.get(fd);
+          let revents = 0;
+          if (!description) revents = 0x20; // POLLNVAL
+          else if (description.kind === 'stdin') {
+            const available = stdinIndex &&
+              (Atomics.load(stdinIndex, 1) - Atomics.load(stdinIndex, 0)) >>> 0;
+            if ((events & 1) && available) revents |= 1; // POLLIN
+          } else if (description.kind === 'stdout' || description.kind === 'stderr') {
+            if (events & 4) revents |= 4; // POLLOUT
+          } else if (description.kind === 'node') {
+            if (events & 1 && (description.node.type !== 'file' || !description.node.loaded ||
+                description.offset < (description.node.data?.length ?? 0)))
+              revents |= 1;
+            if (events & 4 && description.node.type === 'file' &&
+                (description.flags & 3) !== 0)
+              revents |= 4;
+          }
+          store(at + 6n, 2, BigInt(revents));
+          if (revents) ready++;
+        }
+        return ready;
+      };
+      let ready = scan();
+      const timeout = signed32(c);
+      if (ready === 0 && timeout !== 0 && stdinIndex) {
+        const pollsStdin = Array.from({ length: count }, (_, i) =>
+          signed32(load(a + 8n * BigInt(i), 4)) === 0 &&
+          (Number(load(a + 4n + 8n * BigInt(i), 2)) & 1) !== 0).some(Boolean);
+        if (pollsStdin) {
+          const tail = Atomics.load(stdinIndex, 1);
+          Atomics.wait(stdinIndex, 1, tail, timeout < 0 ? Infinity : timeout);
+        } else if (timeout > 0) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, timeout);
+        }
+        ready = scan();
+      }
+      return BigInt(ready);
+    }
     if (nr === 2n || nr === 257n) { // open, openat
       const dirfd = nr === 2n ? -100 : signed32(a);
       const pathPointer = nr === 2n ? a : b;
@@ -286,32 +365,25 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       if (!description) return -9n;
       if (c === 0n) return 0n;
       const length = Number(c > 0x100000n ? 0x100000n : c);
-      if (description.kind === 'stdin') {
-        if (!stdinIndex) return 0n;
-        let head = Atomics.load(stdinIndex, 0) >>> 0;
-        let tail = Atomics.load(stdinIndex, 1) >>> 0;
-        while (head === tail) {
-          Atomics.wait(stdinIndex, 1, tail | 0);
-          head = Atomics.load(stdinIndex, 0) >>> 0;
-          tail = Atomics.load(stdinIndex, 1) >>> 0;
-        }
-        const available = (tail - head) >>> 0;
-        const count = Math.min(length, available);
-        for (let i = 0; i < count; i++)
-          store(b + BigInt(i), 1, BigInt(stdinBytes[(head + i) % INPUT_CAPACITY]));
-        Atomics.store(stdinIndex, 0, (head + count) | 0);
-        Atomics.notify(stdinIndex, 0);
-        return BigInt(count);
+      const result = readToBuffer(description, b, length);
+      return BigInt(result.error ?? result.length);
+    }
+    if (nr === 19n) { // readv
+      const fd = signed32(a), description = current.fds.get(fd);
+      if (!description) return -9n;
+      if (c > 1024n) return -22n;
+      let total = 0n;
+      for (let i = 0n; i < c; i++) {
+        const vector = b + 16n * i;
+        const address = load(vector, 8), requested = load(vector + 8n, 8);
+        if (requested === 0n) continue;
+        const length = Number(requested > 0x100000n ? 0x100000n : requested);
+        const result = readToBuffer(description, address, length);
+        if (result.error !== undefined) return total || BigInt(result.error);
+        total += BigInt(result.length);
+        if (result.length < length) break;
       }
-      if (description.kind !== 'node') return -9n;
-      if (description.node.type === 'file' && !description.node.loaded) {
-        const loaded = loadLazyFile(description.path, description.node);
-        if (loaded.error !== undefined) return BigInt(loaded.error);
-      }
-      const result = readFileDescription(description, length);
-      if (result.error !== undefined) return BigInt(result.error);
-      writeBytes(b, result.bytes);
-      return BigInt(result.bytes.length);
+      return total;
     }
     if (nr === 1n) { // write
       const fd = signed32(a), description = current.fds.get(fd);
@@ -562,7 +634,18 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     }
     if (nr === 60n || nr === 231n) throw new Exit(Number(a & 255n));
     if (nr === 39n) return BigInt(current.pid); // getpid
-    if (nr === 111n || nr === 121n) return BigInt(current.pid);
+    if (nr === 111n) return BigInt(current.processGroup); // getpgrp
+    if (nr === 121n) { // getpgid
+      const pid = signed32(a);
+      return pid === 0 || pid === current.pid ? BigInt(current.processGroup) : -3n;
+    }
+    if (nr === 109n) { // setpgid
+      const pid = signed32(a), group = signed32(b);
+      if (pid !== 0 && pid !== current.pid) return -3n;
+      if (group !== 0 && group !== current.pid && group !== current.processGroup) return -3n;
+      current.processGroup = group || current.pid;
+      return 0n;
+    }
     if (nr === 186n) return BigInt(current.pid); // gettid
     if (nr === 79n) { // getcwd
       const path = new TextEncoder().encode(`${current.cwd}\0`);
@@ -598,7 +681,48 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
       return -22n; // -EINVAL for unsupported options
     }
     if (nr === 218n) return BigInt(current.pid); // set_tid_address
-    if (nr === 16n) return -25n; // ioctl: -ENOTTY, stdout isn't a terminal
+    if (nr === 16n) { // ioctl: standard streams are backed by the browser terminal
+      const fd = signed32(a), request = Number(b);
+      if (fd < 0 || fd > 2 || !current.fds.has(fd)) return -25n;
+      if (request === 0x5401) { // TCGETS
+        for (let offset = 0; offset < 60; offset += 4) store(c + BigInt(offset), 4, 0n);
+        store(c, 4, 0x500n); // ICRNL | IXON
+        store(c + 4n, 4, 0x5n); // OPOST | ONLCR
+        store(c + 8n, 4, 0xbfn); // B38400 | CS8 | CREAD
+        store(c + 12n, 4, 0x8003n); // canonical input and signals; the terminal handles echo
+        const controlChars = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0];
+        controlChars.forEach((value, index) =>
+          store(c + 17n + BigInt(index), 1, BigInt(value)));
+        store(c + 52n, 4, 38400n);
+        store(c + 56n, 4, 38400n);
+        return 0n;
+      }
+      if (request === 0x5402 || request === 0x5403 || request === 0x5404)
+        return 0n; // TCSETS, TCSETSW, TCSETSF
+      if (request === 0x540f) { // TIOCGPGRP
+        store(c, 4, BigInt(current.processGroup));
+        return 0n;
+      }
+      if (request === 0x5410) { // TIOCSPGRP
+        const group = signed32(load(c, 4));
+        if (group <= 0) return -22n;
+        current.processGroup = group;
+        return 0n;
+      }
+      if (request === 0x5413) { // TIOCGWINSZ
+        store(c, 2, 24n);
+        store(c + 2n, 2, 80n);
+        return 0n;
+      }
+      if (request === 0x5414) return 0n; // TIOCSWINSZ
+      if (request === 0x541b) { // FIONREAD
+        const available = stdinIndex
+          ? (Atomics.load(stdinIndex, 1) - Atomics.load(stdinIndex, 0)) >>> 0 : 0;
+        store(c, 4, BigInt(available));
+        return 0n;
+      }
+      return -25n; // -ENOTTY
+    }
     if (nr === 63n) { // uname
       const fields = ['Linux', 'linux-wasm', '6.1.0', '#1 SMP', 'x86_64', '(none)'];
       fields.forEach((field, index) => {
@@ -840,7 +964,13 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     }
     if ((m = name.match(/^__remill_read_memory_(f?)(\d+)$/))) {
       const [, float, bits] = m;
-      return (_, a) => {
+      return (mem, a, result) => {
+        if (float && bits === '80') {
+          const output = new Uint8Array(memory.buffer, Number(result), 10);
+          for (let i = 0; i < output.length; i++)
+            output[i] = byte(a + BigInt(i));
+          return;
+        }
         const v = load(a, bits / 8);
         if (float) {
           scratch.setBigUint64(0, v, true);
@@ -852,6 +982,10 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
     if ((m = name.match(/^__remill_write_memory_(f?)(\d+)$/))) {
       const [, float, bits] = m;
       return (mem, a, v) => {
+        if (float && bits === '80') {
+          writeBytes(a, new Uint8Array(memory.buffer, Number(v), 10));
+          return mem;
+        }
         if (float) {
           scratch[bits === '32' ? 'setFloat32' : 'setFloat64'](0, v, true);
           v = scratch.getBigUint64(0, true);
@@ -884,6 +1018,20 @@ export function createGuest(segments, translate, out, phdr = {}, argv = ['progra
         set('rip', pc + 2n); // resume after `syscall`
         return mem;
       };
+    if (name === '__remill_fpu_exception_clear') return () => {};
+    if (name === '__remill_fpu_exception_test') return () => 0;
+    if (name === '__remill_fpu_get_rounding') return () => 0;
+    if (name === '__remill_fpu_set_rounding') return () => {};
+    const math = {
+      acos: Math.acos, asin: Math.asin, atan: Math.atan, atan2: Math.atan2,
+      ceil: Math.ceil, cos: Math.cos, exp: Math.exp, fabs: Math.abs,
+      floor: Math.floor, fmod: (x, y) => x % y, ldexp, log: Math.log,
+      log10: Math.log10, pow: Math.pow, sin: Math.sin, sqrt: Math.sqrt,
+      tan: Math.tan, trunc: Math.trunc,
+    };
+    if (Object.prototype.hasOwnProperty.call(math, name)) return math[name];
+    const mathName = name.endsWith('f') || name.endsWith('l') ? name.slice(0, -1) : name;
+    if (Object.prototype.hasOwnProperty.call(math, mathName)) return math[mathName];
     if (/^__remill_(flag_computation|compare)_/.test(name)) return (v) => v;
     if (name === '__remill_undefined_64') return () => 0n;
     if (/^__remill_undefined_/.test(name)) return () => 0;

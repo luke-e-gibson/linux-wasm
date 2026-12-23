@@ -15,7 +15,13 @@ export async function compile(ir, entry, base) {
   });
   mod.FS.writeFile('in.ll', ir);
   mod.FS.writeFile('builtins.a', builtins);
-  const code = mod.callMain(['in.ll', entry, 'builtins.a', 'out.wasm', String(base)]);
+  let code;
+  try {
+    code = mod.callMain(['in.ll', entry, 'builtins.a', 'out.wasm', String(base)]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error([log.join('\n'), message].filter(Boolean).join('\n'));
+  }
   if (code !== 0) throw new Error(log.join('\n'));
   return mod.FS.readFile('out.wasm');
 }

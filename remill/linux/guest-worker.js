@@ -45,6 +45,6 @@ self.onmessage = ({ data }) => {
       applets, { fork, filesystemBuffer, loadFile, diskManifest: disk }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });
   } catch (e) {
-    self.postMessage({ type: 'error', message: String(e.message ?? e) });
+    self.postMessage({ type: 'error', message: String(e.stack ?? e.message ?? e) });
   }
 };

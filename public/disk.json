@@ -2,20 +2,30 @@
     "type": "overlay",
     "name": "disk-bin-overlay",
     "files": {
-        "bin/hello": {
+        "usr/bin/hello": {
             "type": "file",
             "mode": 493,
             "contents": { "type": "fetch", "url": "/hello" }
         },
-        "bin/musl": {
+        "usr/bin/lua": {
+            "type": "file",
+            "mode": 493,
+            "contents": { "type": "fetch", "url": "/lua" }
+        },
+        "usr/bin/musl": {
             "type": "file",
             "mode": 493,
             "contents": { "type": "fetch", "url": "/musl" }
         },
-        "bin/ptr": {
+        "usr/bin/ptr": {
             "type": "file",
             "mode": 493,
             "contents": { "type": "fetch", "url": "/ptr" }
+        },
+        "usr/share/lua-tests/floating-point.lua": {
+            "type": "file",
+            "mode": 420,
+            "contents": { "type": "fetch", "url": "/floating-point.lua" }
         } 
     }
 }

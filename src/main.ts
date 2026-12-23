@@ -30,6 +30,7 @@ const fitAddon = new FitAddon();
 term.loadAddon(fitAddon);
 fitAddon.fit();
 
+//Load the busybox binary, the list of applets, and the disk image in parallel
 const [elf, appletList, disk] = await Promise.all([
   fetch('/busybox').then((response) => {
     if (!response.ok) throw new Error(`busybox: HTTP ${response.status}`);
@@ -44,6 +45,8 @@ const [elf, appletList, disk] = await Promise.all([
     return response.json();
   }),
 ]);
+
+// Start the ELF binary in an interactive shell, and connect the terminal to it
 const status = await runElf(elf, (t) => term.write(t), ['sh', '-i'], (writeInput) => {
   let line = '';
   return term.onData((data) => {

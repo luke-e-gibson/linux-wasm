@@ -43,6 +43,7 @@ void *__remill_sync_hyper_call(void *s, void *m, u32 kind) { return m; }
 void *__remill_async_hyper_call(void *s, u64 pc, void *m) {
   REG(2216) = host_syscall(REG(2216), REG(2296), REG(2280), REG(2264),
                            REG(2376), REG(2344), REG(2360));
+  REG(2472) = pc + 2; /* resume after the 2-byte instruction, as hardware does */
   return m;
 }
 

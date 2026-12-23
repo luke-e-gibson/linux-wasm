@@ -1,10 +1,10 @@
-import { lift } from './remill.ts';
-import { compile } from './compile.ts';
+import { lift } from '../compiler/remill.ts';
+import { compile } from '../compiler/compile.ts';
 import { loadElf } from './linux.ts';
 import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.ts';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
-import { binaryFingerprint, functionCacheKey, openFunctionCache } from './function-cache.ts';
-import { loadPrecompiledBundle, precompiledFunction } from './precompiled-cache.ts';
+import { binaryFingerprint, functionCacheKey, openFunctionCache } from '../cache/function-cache.ts';
+import { loadPrecompiledBundle, precompiledFunction } from '../cache/precompiled-cache.ts';
 
 const PRECOMPILED_BASES_CAPACITY = 4 << 20;
 

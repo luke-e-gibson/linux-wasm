@@ -6,8 +6,8 @@ import {
   loadPrecompiledBundle,
   precompiledFunction,
   verifyPrecompiledBundle,
-} from '../src/remill/precompiled-cache.ts';
-import { TOOLCHAIN_VERSION } from '../src/remill/function-cache.ts';
+} from '../src/cache/precompiled-cache.ts';
+import { TOOLCHAIN_VERSION } from '../src/cache/function-cache.ts';
 
 const wasm = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]);
 const binaryHash = 'a'.repeat(64);

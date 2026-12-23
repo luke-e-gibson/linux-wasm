@@ -1,5 +1,5 @@
 // Browser wrapper for the web build of remill-lift.
-import createRemill from './remill-lift-22.js';
+import createRemill from '../wasm/remill-lift-22.js';
 
 // Must match the path compiled into the binary.
 const DIR = '/opt/remill/share/remill/22/semantics';

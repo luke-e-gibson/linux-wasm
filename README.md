@@ -39,13 +39,14 @@ The build type-checks TypeScript before writing the production output to `dist/`
 
 ## Rebuild native and WebAssembly assets
 
-Hand-written JavaScript modules and tests live in `src/remill/`. The Docker
-asset build generates the Remill and IRC JavaScript/WebAssembly bundles and
-copies those generated files into that folder. `pnpm build:assets` also
-rebuilds the Lua executable and the `hello`/`ptr` test executables, copying
-their outputs into `public/`. The Docker build contexts are grouped under
-`native/` (`busybox/`, `lua/`, and `remill/`). This is a long, network-dependent
-build:
+The Docker asset build generates the Remill and IRC JavaScript/WebAssembly
+bundles and copies those generated files into `src/remill/`. The application
+code is organized under `src/compiler/` (lifting and compilation), `src/runtime/`
+(guest runtime, filesystem, ELF loader, and worker runner), and `src/cache/`
+(IndexedDB caches). `pnpm build:assets` also rebuilds the Lua executable and
+the `hello`/`ptr` test executables, copying their outputs into `public/`. The
+Docker build contexts are grouped under `native/` (`busybox/`, `lua/`, and
+`remill/`). This is a long, network-dependent build:
 
 ```powershell
 $env:JOBS = "8"

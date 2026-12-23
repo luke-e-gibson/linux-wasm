@@ -1,11 +1,11 @@
-import createIrc from './irc.js';
+import createIrc from '../wasm/irc.js';
 import { createWasmInstantiator, loadAsset, loadWasmModule } from './wasm.ts';
 
 /** Compile lifted IR to a module whose data and stack start at `base`. */
 export async function compile(ir, entry, base) {
   const log = [];
   const [wasmModule, builtins] = await Promise.all([
-    loadWasmModule('irc.wasm', new URL('./irc.wasm', import.meta.url)),
+    loadWasmModule('irc.wasm', new URL('../remill/irc.wasm', import.meta.url)),
     loadAsset('builtins.a'),
   ]);
   const mod = await createIrc({

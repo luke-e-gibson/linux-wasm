@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { loadElf } from '../src/remill/linux.ts';
+import { loadElf } from '../src/runtime/linux.ts';
 
 test('loads executable segments and program-header metadata from static ELF files', () => {
   const bytes = readFileSync(new URL('../public/hello', import.meta.url));

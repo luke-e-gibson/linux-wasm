@@ -1,4 +1,4 @@
-import createIrc from './irc.js';
+import createIrc from '../wasm/irc.js';
 
 const asset = async (name) => {
   const res = await fetch(`${import.meta.env.BASE_URL}remill/${name}`);

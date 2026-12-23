@@ -1,5 +1,5 @@
 // Browser wrapper for the web build of remill-lift.
-import createRemill from './remill-lift-22.js';
+import createRemill from '../wasm/remill-lift-22.js';
 import { createWasmInstantiator, loadAsset, loadWasmModule } from './wasm.ts';
 
 // Must match the path compiled into the binary.
@@ -17,7 +17,7 @@ function loadSemantics() {
 export async function lift(hex, address = 0x1000, entry = address) {
   const [bc, wasmModule] = await Promise.all([
     semantics ??= loadSemantics(),
-    loadWasmModule('remill-lift-22.wasm', new URL('./remill-lift-22.wasm', import.meta.url)),
+    loadWasmModule('remill-lift-22.wasm', new URL('../remill/remill-lift-22.wasm', import.meta.url)),
   ]);
   const log = [];
   // A fresh instance per call, because main() is not written to run twice.

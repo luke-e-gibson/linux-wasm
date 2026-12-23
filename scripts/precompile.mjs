@@ -4,14 +4,14 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { loadElf } from '../src/remill/linux.ts';
-import { symbols, translate } from '../src/remill/runner.ts';
-import { setAssetLoader } from '../src/remill/wasm.ts';
-import { TOOLCHAIN_VERSION } from '../src/remill/function-cache.ts';
+import { loadElf } from '../src/runtime/linux.ts';
+import { symbols, translate } from '../src/runtime/runner.ts';
+import { setAssetLoader } from '../src/compiler/wasm.ts';
+import { TOOLCHAIN_VERSION } from '../src/cache/function-cache.ts';
 import {
   compileFunctions,
   inExecutableSegment,
-} from '../src/remill/precompile-functions.ts';
+} from '../src/compiler/precompile-functions.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MAGIC = new Uint8Array([76, 87, 80, 67, 65, 67, 72, 69]);

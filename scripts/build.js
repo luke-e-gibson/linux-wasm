@@ -32,7 +32,7 @@ const inContainer = (image, ...cmd) =>
   docker('run', '--rm', '-v', `${linux}:/w`, '-w', '/w', image, ...cmd);
 
 if (!process.argv.includes('--copy-only')) {
-  const jobs = ['--build-arg', `JOBS=${process.env.JOBS ?? 16}`];
+  const jobs = ['--build-arg', `JOBS=${process.env.JOBS ?? 4}`];
   // Keep earlier output out of the irc build context, or it recompiles every time.
   const ignore = join(irc, '.dockerignore');
   if (!existsSync(ignore)) writeFileSync(ignore, 'dist-irc\n.dockerignore\n');
@@ -40,12 +40,9 @@ if (!process.argv.includes('--copy-only')) {
   docker('build', ...jobs, '--target', 'artifacts', '--output', join(remill, 'dist'), remill);
   docker('build', ...jobs, '--target', 'wasm', '-t', 'remill-wasm-build', remill);
   docker('build', ...jobs, '--output', join(irc, 'dist-irc'), irc);
-  // linux/runtime.c has syscall support, so it replaces the one built with irc.
-  inContainer('emscripten/emsdk:4.0.9', '/emsdk/upstream/bin/clang',
-    '--target=wasm32-unknown-unknown', '-O2', '-ffreestanding', '-fno-builtin',
-    '-mbulk-memory', '-c', 'runtime.c', '-o', 'runtime.o');
-  inContainer('gcc:14', 'gcc', '-static', '-nostdlib', '-ffreestanding', '-fno-pie',
-    '-no-pie', '-O1', '-fno-stack-protector', '-mgeneral-regs-only', 'hello.c', '-o', 'hello');
+  for (const name of ['hello', 'ptr'])
+    inContainer('gcc:14', 'gcc', '-static', '-nostdlib', '-ffreestanding', '-fno-pie',
+      '-no-pie', '-O1', '-fno-stack-protector', '-mgeneral-regs-only', `${name}.c`, '-o', name);
 }
 
 const web = join(remill, 'dist', 'web');
@@ -55,12 +52,13 @@ const files = {
     join(web, 'remill-lift-22.js'), join(web, 'remill-lift-22.wasm'),
     join(out, 'irc.js'), join(out, 'irc.wasm'),
     join(linux, 'remill.js'), join(linux, 'compile.js'), join(linux, 'linux.js'),
+    join(linux, 'guest.js'), join(linux, 'guest-worker.js'), join(linux, 'runner.js'),
   ],
   'public/remill': [
     join(remill, 'dist', 'share', 'remill', '22', 'semantics', 'amd64.bc'),
-    join(linux, 'runtime.o'), join(out, 'builtins.a'),
+    join(out, 'builtins.a'),
   ],
-  public: [join(linux, 'hello')],
+  public: [join(linux, 'hello'), join(linux, 'ptr')],
 };
 
 const missing = Object.values(files).flat().filter((f) => !existsSync(f));

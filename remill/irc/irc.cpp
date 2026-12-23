@@ -1,4 +1,6 @@
-// irc <in.ll> <entry> <runtime.o> <builtins.a> <out.wasm>
+// irc <in.ll> <entry> <builtins.a> <out.wasm> <base>
+// Emits one module per translation. Anything the IR doesn't define (intrinsics,
+// untranslated sub_* functions) becomes an import for the runtime to resolve.
 #include <lld/Common/Driver.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -18,7 +20,7 @@ using namespace llvm;
 static int fail(const Twine &msg) { errs() << "irc: " << msg << "\n"; return 1; }
 
 int main(int argc, char **argv) {
-  if (argc != 6) return fail("usage: irc in.ll entry runtime.o builtins.a out.wasm");
+  if (argc != 6) return fail("usage: irc in.ll entry builtins.a out.wasm base");
   LLVMInitializeWebAssemblyTargetInfo();
   LLVMInitializeWebAssemblyTarget();
   LLVMInitializeWebAssemblyTargetMC();
@@ -79,10 +81,12 @@ int main(int argc, char **argv) {
     pm.run(*mod);
   }
 
-  const char *args[] = {"wasm-ld", "--no-entry", "--export=rt_state",
-                        "--export=rt_run", "--export=rt_exit_kind",
-                        "--export=rt_exit_pc", "lifted.o", argv[3], argv[4],
-                        "-o", argv[5]};
+  // Each module gets its own slice of the shared memory for data and stack.
+  std::string base = std::string("--global-base=") + argv[5];
+  const char *args[] = {"wasm-ld", "--no-entry", "--export=__lifted_entry",
+                        "--import-memory", "--allow-undefined", base.c_str(),
+                        "--no-stack-first", "-z", "stack-size=16384",
+                        "lifted.o", argv[3], "-o", argv[4]};
   auto r = lld::lldMain(args, outs(), errs(), {{lld::Wasm, &lld::wasm::link}});
   return r.retCode;
 }

@@ -92,11 +92,11 @@ const status = await runElf(elf, (t) => term.write(t), ['sh', '-i'], (writeInput
     writeInput(data);
   });
 }, {
-  HOME: '/ksdjfgh',
+  HOME: '/home',
   LANG: 'C',
   LOGNAME: 'root',
   PATH: '/bin:/usr/bin:/sbin:/usr/sbin',
-  PS1: 'root@linux-wasm:/$ ',
+  PS1: 'root@linux-wasm:$PWD$ ',
   PWD: '/',
   SHELL: '/bin/sh',
   TERM: 'xterm-256color',

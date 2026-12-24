@@ -4,7 +4,7 @@ const DIRECTORIES = [
   '/usr/local/bin', '/usr/local/sbin', '/usr/sbin', '/var', '/var/log',
   '/var/run', '/var/tmp',
 ];
-export const MAX_LAZY_FILE_SIZE = 64 << 20;
+export const MAX_LAZY_FILE_SIZE = 160 << 20;
 
 type Timestamps = {
   atimeSec: number;

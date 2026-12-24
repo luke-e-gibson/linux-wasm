@@ -7,6 +7,63 @@ included test executables.
 
 A precompiled demo is available here: [Demo](https://wlinux.lukegibson.dev), this does not seem to work on firefox at the moment please we a chromium based web browser
 
+## Syscalls
+
+The runtime implements **72 x86-64 Linux syscall numbers** in
+`src/runtime/guest.ts` (some are minimal stubs or only support the flags
+needed by BusyBox). Implemented calls:
+
+- **Process, identity, and memory:** `mmap(9)`, `mprotect(10)`, `munmap(11)`,
+  `brk(12)`, `getpid(39)`, `clone(56, limited flags)`, `fork(57)`,
+  `execve(59)`, `exit(60)`, `wait4(61)`, `getcwd(79)`, `chdir(80)`,
+  `fchdir(81)`, `getuid(102)`, `getgid(104)`, `setuid(105)`,
+  `setgid(106)`, `geteuid(107)`, `getegid(108)`, `setpgid(109)`,
+  `getppid(110)`, `getpgrp(111)`, `getpgid(121)`, `arch_prctl(158)`,
+  `prctl(157)`, `gettid(186)`, `tkill(200)`, `set_tid_address(218)`,
+  `exit_group(231)`.
+- **Files, pipes, and descriptors:** `read(0)`, `write(1)`, `open(2)`,
+  `close(3)`, `stat(4)`, `fstat(5)`, `lstat(6)`, `poll(7)`, `lseek(8)`,
+  `readv(19)`, `writev(20)`, `access(21)`, `pipe(22)`, `dup(32)`, `dup2(33)`,
+  `sendfile(40)`, `fcntl(72)`, `rename(82)`, `mkdir(83)`, `rmdir(84)`,
+  `unlink(87)`, `readlink(89)`, `getdents64(217)`, `utimes(235)`, `openat(257)`,
+  `mkdirat(258)`, `futimesat(261)`, `newfstatat(262)`, `unlinkat(263)`,
+  `readlinkat(267)`, `faccessat(269)`, `utimensat(280)`, `dup3(292)`,
+  `pipe2(293)`.
+- **Signals, time, and system information:** `rt_sigaction(13)`,
+  `rt_sigprocmask(14)`, `ioctl(16)`, `nanosleep(35)`, `uname(63)`,
+  `gettimeofday(96)`, `sysinfo(99)`, `rt_sigsuspend(130)`, `clock_gettime(228)`.
+
+Current limitations include anonymous-only `mmap`, no-op `mprotect`/`munmap`,
+no real signal handler delivery, single-thread `clone`, and a fixed subset of
+`ioctl` and `fcntl` operations.
+
+### What is still needed for most Linux programs
+
+The remaining work is grouped below roughly by how much it blocks running
+common Linux binaries:
+
+| Area | Missing syscalls | What they provide / why they are needed |
+| --- | --- | --- |
+| Threads and userspace locking | `futex(202)`, `set_robust_list(273)`, `get_robust_list(274)`, `clone3(435)`, full `clone` flags, `rseq(334)` | Mutexes, condition variables, `pthread_create`, C++/Rust runtimes, thread-local storage, and safe thread cleanup. |
+| Dynamic executables | File-backed `mmap(9)`, `mremap(25)`, `madvise(28)`, `msync(26)`, ELF `PT_INTERP`/shared-library loading | Running normally linked ELF files that depend on `ld-linux`/`ld-musl` and shared libraries instead of requiring fully static executables. |
+| Randomness | `getrandom(318)`, plus `/dev/urandom` | Startup canaries, hash seeds, temporary names, cryptography, and libraries that assume the kernel CSPRNG. |
+| Signals | `kill(62)`, `tgkill(234)`, `rt_sigreturn(15)`, `sigaltstack(131)`, `pause(34)`, `rt_sigpending(127)`, `rt_sigtimedwait(128)` | Real signal delivery and handler return, process-to-process signalling, shell job control, timeouts, debuggers, and crash handling. Signal handlers are currently recorded but not invoked. |
+| File metadata and mutation | `truncate(76)`, `ftruncate(77)`, `chmod(90)`, `fchmod(91)`, `fchmodat(268)`, `chown(92)`, `fchown(93)`, `lchown(94)`, `fchownat(260)`, `umask(95)`, `statx(332)`, `statfs(137)`, `fstatfs(138)` | Editors, build tools, package managers, shells (`umask`), and programs that truncate, chmod, or inspect filesystems. |
+| Links and path operations | `symlink(88)`, `symlinkat(266)`, `link(86)`, `linkat(265)`, `renameat(264)`, `renameat2(316)`, `mknod(133)`, `mknodat(259)` | `ln`, package installation, atomic file replacement, and programs that create symlinks or hard links. |
+| Durability and locking | `fsync(74)`, `fdatasync(75)`, `sync(162)`, `syncfs(306)`, `flock(73)`, `fcntl` byte-range locks, `fallocate(285)` | Databases, SQLite, package managers, editors, and any tool that expects durable or locked files. |
+| Time and scheduling | `time(201)`, `clock_getres(229)`, `clock_nanosleep(230)`, `getitimer(36)`, `setitimer(38)`, `alarm(37)`, `sched_yield(24)`, `sched_getaffinity(204)`, `sched_setaffinity(203)`, `getrusage(98)`, `times(100)` | Timeouts, CPU counts (`nproc`), cooperative scheduling, resource usage reporting, and libc/runtime timing. |
+| Limits and resource queries | `getrlimit(97)`, `setrlimit(160)`, `prlimit64(302)` | Allocators, runtimes, and utilities that probe stack size, file-descriptor limits, and memory limits. |
+| Event loops and async I/O | `select(23)`, `pselect6(270)`, `ppoll(271)`, `epoll_create1(291)`, `epoll_ctl(233)`, `epoll_wait(232)`, `eventfd2(290)`, `timerfd_create(283)`, `timerfd_settime(286)`, `signalfd4(289)` | Event-driven programs, servers, shells, and runtimes that wait on multiple descriptors, timers, or signals. |
+| Sockets and IPC | `socket(41)`, `socketpair(53)`, `bind(49)`, `listen(50)`, `accept(43)`, `accept4(288)`, `connect(42)`, `sendto(44)`, `recvfrom(45)`, `sendmsg(46)`, `recvmsg(47)`, `shutdown(48)`, `setsockopt(54)`, `getsockopt(55)` | Local IPC (`AF_UNIX`/`socketpair`) and networking. The browser runtime would need a backend for TCP/UDP, for example over WebSockets or a proxy. |
+| Process creation details | `vfork(58)`, `waitid(247)`, `close_range(436)`, `execveat(322)`, `pidfd_open(434)`, `pidfd_send_signal(424)` | Modern libc `posix_spawn`/`system`, status APIs, and descriptor cleanup during spawn. |
+| Identity and capabilities | `getgroups(115)`, `setgroups(116)`, `getresuid(118)`, `getresgid(120)`, `setresuid(117)`, `setresgid(119)`, `capget(125)`, `capset(126)` | Programs that inspect or drop supplementary groups and capabilities. |
+| Special filesystems and devices | Dynamic `/proc` (maps, status, cpuinfo, meminfo), `/dev/urandom`, `memfd_create(319)` | `ps`, `top`, `free`, runtimes that inspect `/proc/self`, and programs that need anonymous in-memory files. |
+
+The largest steps toward running ordinary Linux binaries are therefore: real
+threads (`futex` + full `clone`/`clone3`), `getrandom`, real signal delivery,
+file-backed `mmap` plus a dynamic linker, and the common file-metadata/time
+syscalls above.
+
 ## Prerequisites
 
 - Node.js 22.6+ and pnpm

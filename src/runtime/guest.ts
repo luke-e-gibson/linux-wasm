@@ -8,6 +8,17 @@ const STATE_SIZE = 4096;
 const MEMORY_PAGE_SIZE = 65536;
 export const INPUT_CAPACITY = 1 << 20;
 export const FILESYSTEM_BUFFER_CAPACITY = 16 << 20;
+const PIPE_CAPACITY = 1 << 16;
+const PIPE_HEADER_SIZE = 64;
+const PIPE_HEAD = 0;
+const PIPE_TAIL = 1;
+const PIPE_READERS = 2;
+const PIPE_WRITERS = 3;
+const PIPE_LOCK = 4;
+const PIPE_EVENTS = 5;
+const PIPE_INO = 6;
+const O_NONBLOCK = 0x800;
+const O_CLOEXEC = 0x80000;
 const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 40n, 59n, 80n, 81n, 82n,
   83n, 84n, 87n, 89n, 217n, 235n, 257n, 258n, 261n, 262n, 263n, 267n, 269n, 280n]);
 const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
@@ -24,7 +35,12 @@ type NodeDescriptor = {
   dirIndex: number;
 };
 type StdioDescriptor = { kind: 'stdin' | 'stdout' | 'stderr'; offset: number };
-type FileDescriptor = NodeDescriptor | StdioDescriptor;
+type PipeDescriptor = {
+  kind: 'pipe-read' | 'pipe-write';
+  buffer: SharedArrayBuffer;
+  nonblock: boolean;
+};
+type FileDescriptor = NodeDescriptor | StdioDescriptor | PipeDescriptor;
 type Termios = {
   iflag: number;
   oflag: number;
@@ -82,6 +98,7 @@ type Process = {
   signalActions: Map<bigint, bigint[]>;
   cwd: string;
   fds: Map<number, FileDescriptor>;
+  cloexec: Set<number>;
   children: Map<number, SharedArrayBuffer>;
   childSignal: SharedArrayBuffer;
   exited: boolean;
@@ -194,6 +211,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       [1, { kind: 'stdout', offset: 0 }],
       [2, { kind: 'stderr', offset: 0 }],
     ]),
+    cloexec: new Set(),
     children: new Map(), childSignal: new SharedArrayBuffer(4),
     exited: false, exitStatus: 0, umask: 0o022,
     tty: {
@@ -201,6 +219,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       emptyRead: false, quoteNext: false,
     },
   });
+  let nextPipeIno = 1;
   let current = makeProcess(1, 0);
 
   const page = (a) => {
@@ -540,6 +559,149 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     while (current.fds.has(fd)) fd++;
     return fd;
   };
+  const isPipeDescriptor = (description: FileDescriptor): description is PipeDescriptor =>
+    description.kind === 'pipe-read' || description.kind === 'pipe-write';
+  const pipeControl = (description: PipeDescriptor) =>
+    new Int32Array(description.buffer, 0, 8);
+  const pipeData = (description: PipeDescriptor) =>
+    new Uint8Array(description.buffer, PIPE_HEADER_SIZE, PIPE_CAPACITY);
+  const lockPipe = (control: Int32Array) => {
+    while (Atomics.compareExchange(control, PIPE_LOCK, 0, 1) !== 0)
+      Atomics.wait(control, PIPE_LOCK, 1);
+  };
+  const unlockPipe = (control: Int32Array) => {
+    Atomics.store(control, PIPE_LOCK, 0);
+    Atomics.notify(control, PIPE_LOCK, 1);
+  };
+  const wakePipe = (control: Int32Array) => {
+    Atomics.add(control, PIPE_EVENTS, 1);
+    Atomics.notify(control, PIPE_EVENTS);
+  };
+  const retainPipe = (description: PipeDescriptor) => {
+    const control = pipeControl(description);
+    Atomics.add(control, description.kind === 'pipe-read' ? PIPE_READERS : PIPE_WRITERS, 1);
+  };
+  const releasePipe = (description: PipeDescriptor) => {
+    const control = pipeControl(description);
+    Atomics.sub(control, description.kind === 'pipe-read' ? PIPE_READERS : PIPE_WRITERS, 1);
+    wakePipe(control);
+  };
+  const closeFd = (fd: number) => {
+    const description = current.fds.get(fd);
+    if (!description) return false;
+    if (isPipeDescriptor(description)) releasePipe(description);
+    current.fds.delete(fd);
+    current.cloexec.delete(fd);
+    return true;
+  };
+  const setFd = (fd: number, description: FileDescriptor) => {
+    const existing = current.fds.get(fd);
+    if (existing === description) {
+      current.cloexec.delete(fd);
+      return;
+    }
+    if (isPipeDescriptor(description)) retainPipe(description);
+    if (existing && isPipeDescriptor(existing)) releasePipe(existing);
+    current.fds.set(fd, description);
+    current.cloexec.delete(fd);
+  };
+  const closeProcessPipes = () => {
+    for (const description of current.fds.values())
+      if (isPipeDescriptor(description)) releasePipe(description);
+  };
+  const readPipe = (description: PipeDescriptor, address: bigint,
+    length: number): { length?: number; error?: number } => {
+    const control = pipeControl(description);
+    if (length <= 0) return { length: 0 };
+    while (true) {
+      const observed = Atomics.load(control, PIPE_EVENTS);
+      lockPipe(control);
+      const head = Atomics.load(control, PIPE_HEAD) >>> 0;
+      const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
+      const available = (tail - head) >>> 0;
+      if (available > 0) {
+        const count = Math.min(available, length);
+        const data = pipeData(description);
+        for (let i = 0; i < count; i++)
+          store(address + BigInt(i), 1, BigInt(data[(head + i) & (PIPE_CAPACITY - 1)]));
+        Atomics.store(control, PIPE_HEAD, (head + count) | 0);
+        Atomics.add(control, PIPE_EVENTS, 1);
+        unlockPipe(control);
+        Atomics.notify(control, PIPE_EVENTS);
+        return { length: count };
+      }
+      const writers = Atomics.load(control, PIPE_WRITERS);
+      unlockPipe(control);
+      if (writers <= 0) return { length: 0 };
+      if (description.nonblock) return { error: -11 }; // -EAGAIN
+      Atomics.wait(control, PIPE_EVENTS, observed);
+    }
+  };
+  const signalBrokenPipe = () => {
+    const signal = 13;
+    if (current.signalMask & (1n << BigInt(signal - 1))) return;
+    const action = current.signalActions.get(BigInt(signal));
+    const handler = action ? action[0] : 0n;
+    if (handler === 0n) throw new Exit(128 + signal);
+  };
+  const writePipe = (description: PipeDescriptor,
+    bytes: Uint8Array): { length?: number; error?: number } => {
+    if (bytes.length === 0) return { length: 0 };
+    const control = pipeControl(description);
+    const data = pipeData(description);
+    let written = 0;
+    while (written < bytes.length) {
+      const observed = Atomics.load(control, PIPE_EVENTS);
+      lockPipe(control);
+      if (Atomics.load(control, PIPE_READERS) <= 0) {
+        unlockPipe(control);
+        if (written > 0) return { length: written };
+        signalBrokenPipe();
+        return { error: -32 }; // -EPIPE
+      }
+      const head = Atomics.load(control, PIPE_HEAD) >>> 0;
+      const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
+      const space = PIPE_CAPACITY - ((tail - head) >>> 0);
+      if (space > 0) {
+        const count = Math.min(space, bytes.length - written);
+        for (let i = 0; i < count; i++)
+          data[(tail + i) & (PIPE_CAPACITY - 1)] = bytes[written + i];
+        Atomics.store(control, PIPE_TAIL, (tail + count) | 0);
+        Atomics.add(control, PIPE_EVENTS, 1);
+        unlockPipe(control);
+        Atomics.notify(control, PIPE_EVENTS);
+        written += count;
+        continue;
+      }
+      unlockPipe(control);
+      if (description.nonblock)
+        return written > 0 ? { length: written } : { error: -11 };
+      Atomics.wait(control, PIPE_EVENTS, observed);
+    }
+    return { length: written };
+  };
+  const openPipe = (flags: number) => {
+    const buffer = new SharedArrayBuffer(PIPE_HEADER_SIZE + PIPE_CAPACITY);
+    const control = new Int32Array(buffer, 0, 8);
+    Atomics.store(control, PIPE_READERS, 1);
+    Atomics.store(control, PIPE_WRITERS, 1);
+    Atomics.store(control, PIPE_INO, nextPipeIno++);
+    const nonblock = (flags & O_NONBLOCK) !== 0;
+    const cloexec = (flags & O_CLOEXEC) !== 0;
+    const readFd = allocateFd();
+    current.fds.set(readFd, {
+      kind: 'pipe-read', buffer, nonblock,
+    });
+    const writeFd = allocateFd();
+    current.fds.set(writeFd, {
+      kind: 'pipe-write', buffer, nonblock,
+    });
+    if (cloexec) {
+      current.cloexec.add(readFd);
+      current.cloexec.add(writeFd);
+    }
+    return [readFd, writeFd];
+  };
   const readFileDescription = (description, length) => {
     if (description.node.type === 'directory') return { error: -21 };
     if (description.node.type === 'device') {
@@ -554,7 +716,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     description.node.atimeNsec = accessed.nanoseconds;
     return { bytes };
   };
-  const readToBuffer = (description, address, length) => {
+  const readToBuffer = (description, address,
+    length): { length?: number; error?: number } => {
     if (description.kind === 'stdin') {
       if (!stdinIndex) return { length: 0 };
       const values = readTty(length);
@@ -562,6 +725,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         store(address + BigInt(i), 1, BigInt(values[i]));
       return { length: values.length };
     }
+    if (description.kind === 'pipe-read')
+      return readPipe(description, address, length);
     if (description.kind !== 'node') return { error: -9 };
     if (description.node.type === 'file' && !description.node.loaded) {
       const loaded = loadLazyFile(description.path, description.node);
@@ -696,6 +861,26 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
             if ((events & 1) && ttyInputAvailable()) revents |= 1; // POLLIN
           } else if (description.kind === 'stdout' || description.kind === 'stderr') {
             if (events & 4) revents |= 4; // POLLOUT
+          } else if (description.kind === 'pipe-read') {
+            const control = pipeControl(description);
+            lockPipe(control);
+            const head = Atomics.load(control, PIPE_HEAD) >>> 0;
+            const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
+            const hasData = tail !== head;
+            const writers = Atomics.load(control, PIPE_WRITERS);
+            unlockPipe(control);
+            if ((events & 1) && (hasData || writers <= 0)) revents |= 1;
+            if (writers <= 0) revents |= 0x10; // POLLHUP
+          } else if (description.kind === 'pipe-write') {
+            const control = pipeControl(description);
+            lockPipe(control);
+            const head = Atomics.load(control, PIPE_HEAD) >>> 0;
+            const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
+            const space = PIPE_CAPACITY - ((tail - head) >>> 0);
+            const readers = Atomics.load(control, PIPE_READERS);
+            unlockPipe(control);
+            if (readers <= 0) revents |= 0x8; // POLLERR
+            else if ((events & 4) && space > 0) revents |= 4;
           } else if (description.kind === 'node') {
             if (events & 1 && (description.node.type !== 'file' || !description.node.loaded ||
                 description.offset < (description.node.data?.length ?? 0)))
@@ -724,6 +909,14 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         ready = scan();
       }
       return BigInt(ready);
+    }
+    if (nr === 22n || nr === 293n) { // pipe, pipe2
+      const flags = nr === 293n ? Number(BigInt.asUintN(32, b)) : 0;
+      if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -22n; // -EINVAL
+      const [readFd, writeFd] = openPipe(flags);
+      store(a, 4, BigInt(readFd));
+      store(a + 4n, 4, BigInt(writeFd));
+      return 0n;
     }
     if (nr === 2n || nr === 257n) { // open, openat
       const dirfd = nr === 2n ? -100 : signed32(a);
@@ -763,11 +956,12 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         offset: flags & 0x400 ? node.data?.length ?? 0 : 0,
         dirIndex: 0,
       });
+      if (flags & O_CLOEXEC) current.cloexec.add(fd);
       return BigInt(fd);
     }
     if (nr === 3n) { // close
       const fd = signed32(a);
-      return current.fds.delete(fd) ? 0n : -9n;
+      return closeFd(fd) ? 0n : -9n;
     }
     if (nr === 0n) { // read
       const fd = signed32(a), description = current.fds.get(fd);
@@ -803,6 +997,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         out(new TextDecoder().decode(bytes));
         return BigInt(length);
       }
+      if (description.kind === 'pipe-write') {
+        const result = writePipe(description, bytes);
+        return BigInt(result.error ?? result.length);
+      }
       if (description.kind !== 'node') return -9n;
       if (description.node.type === 'file' && !description.node.loaded) {
         const loaded = loadLazyFile(description.path, description.node);
@@ -823,6 +1021,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       if (description.kind === 'stdout' || description.kind === 'stderr') {
         out(new TextDecoder().decode(bytes));
         return BigInt(bytes.length);
+      }
+      if (description.kind === 'pipe-write') {
+        const result = writePipe(description, bytes);
+        return BigInt(result.error ?? result.length);
       }
       if (description.kind !== 'node') return -9n;
       if (description.node.type === 'file' && !description.node.loaded) {
@@ -884,6 +1086,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       if (outDescription.kind === 'stdout' || outDescription.kind === 'stderr') {
         out(new TextDecoder().decode(bytes));
         result = { length: bytes.length };
+      } else if (outDescription.kind === 'pipe-write') {
+        result = writePipe(outDescription, bytes);
       } else if (outDescription.kind === 'node') {
         if (outDescription.node.type === 'file' && !outDescription.node.loaded) {
           const loaded = loadLazyFile(outDescription.path, outDescription.node);
@@ -936,7 +1140,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     }
     if (nr === 8n) { // lseek
       const description = current.fds.get(signed32(a));
-      if (!description || description.kind !== 'node') return -9n;
+      if (!description) return -9n;
+      if (description.kind !== 'node') return -29n; // -ESPIPE
       const offset = BigInt.asIntN(64, b);
       if (description.node.type === 'directory') {
         if (c === 0n && offset === 0n) description.dirIndex = 0;
@@ -961,12 +1166,18 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (nr === 5n) { // fstat
       const description = current.fds.get(signed32(a));
       if (!description) return -9n;
-      const node = description.kind === 'node' ? description.node : {
-        ino: Number(a) + 1,
-        type: 'device',
-        mode: 0o20666,
-        data: null,
-      };
+      const node = description.kind === 'node' ? description.node
+        : isPipeDescriptor(description) ? {
+          ino: pipeControl(description)[PIPE_INO],
+          type: 'fifo',
+          mode: 0o10600,
+          data: null,
+        } : {
+          ino: Number(a) + 1,
+          type: 'device',
+          mode: 0o20666,
+          data: null,
+        };
       statBuffer(b, node);
       return 0n;
     }
@@ -1004,13 +1215,15 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       if (!description) return -9n;
       if (nr === 32n) {
         const fd = allocateFd();
-        current.fds.set(fd, description);
+        setFd(fd, description);
         return BigInt(fd);
       }
       const newfd = signed32(b);
       if (newfd < 0 || (nr === 292n && oldfd === newfd)) return -22n;
+      if (nr === 292n && (Number(c) & ~O_CLOEXEC) !== 0) return -22n;
       if (oldfd === newfd) return BigInt(newfd);
-      current.fds.set(newfd, description);
+      setFd(newfd, description);
+      if (nr === 292n && (Number(c) & O_CLOEXEC)) current.cloexec.add(newfd);
       return BigInt(newfd);
     }
     if (nr === 72n) { // fcntl
@@ -1021,12 +1234,26 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         const minimum = Math.max(0, signed32(c));
         let nextfd = minimum;
         while (current.fds.has(nextfd)) nextfd++;
-        current.fds.set(nextfd, description);
+        setFd(nextfd, description);
+        if (command === 1030) current.cloexec.add(nextfd);
         return BigInt(nextfd);
       }
-      if (command === 1) return 0n;
-      if (command === 2 || command === 4) return 0n;
-      if (command === 3) return BigInt(description.kind === 'node' ? description.flags : 0);
+      if (command === 1) return current.cloexec.has(fd) ? 1n : 0n;
+      if (command === 2) {
+        if (Number(c) & 1) current.cloexec.add(fd);
+        else current.cloexec.delete(fd);
+        return 0n;
+      }
+      if (command === 3) {
+        if (description.kind === 'node') return BigInt(description.flags);
+        if (isPipeDescriptor(description)) return BigInt(description.nonblock ? O_NONBLOCK : 0);
+        return 0n;
+      }
+      if (command === 4) {
+        if (isPipeDescriptor(description))
+          description.nonblock = (Number(c) & O_NONBLOCK) !== 0;
+        return 0n;
+      }
       return -22n;
     }
     if (nr === 83n || nr === 258n) { // mkdir, mkdirat
@@ -1204,7 +1431,9 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (nr === 16n) { // ioctl: standard streams are backed by the browser terminal
       const fd = signed32(a), request = Number(b);
       const description = current.fds.get(fd);
-      if (!description || description.kind === 'node') return -25n; // -ENOTTY
+      if (!description || (description.kind !== 'stdin' &&
+          description.kind !== 'stdout' && description.kind !== 'stderr'))
+        return -25n; // -ENOTTY
       const tty = current.tty;
       if (request === 0x5401) { // TCGETS
         writeTermios(c, tty.termios);
@@ -1307,6 +1536,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         bytes = loaded.bytes.slice();
         precompiledBases = loaded.precompiledBases;
       }
+      for (const fd of [...current.cloexec]) closeFd(fd);
       throw new ExecRequest(nextArgv.length ? nextArgv : [path],
         Object.fromEntries(nextEnvironment.map((entry) => {
           const separator = entry.indexOf('=');
@@ -1367,46 +1597,50 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
 
   function executeProcess(startPc, followReturns = false) {
     let pc = startPc;
-    while (true) {
-      try {
-        dispatch(pc);
-        const returnPc = get('rip');
-        if (followReturns && returnPc !== 0n && returnPc !== pc) {
-          pc = returnPc;
-          continue;
-        }
-        current.exited = true;
-        current.exitStatus = Number(get('rax') & 255n);
-        return current.exitStatus;
-      } catch (error) {
-        if (error instanceof Exit) {
+    try {
+      while (true) {
+        try {
+          dispatch(pc);
+          const returnPc = get('rip');
+          if (followReturns && returnPc !== 0n && returnPc !== pc) {
+            pc = returnPc;
+            continue;
+          }
           current.exited = true;
-          current.exitStatus = error.status;
-          return error.status;
+          current.exitStatus = Number(get('rax') & 255n);
+          return current.exitStatus;
+        } catch (error) {
+          if (error instanceof Exit) {
+            current.exited = true;
+            current.exitStatus = error.status;
+            return error.status;
+          }
+          if (!(error instanceof ExecRequest)) throw error;
+          if (error.bytes) {
+            const image = loadElf(error.bytes.buffer);
+            imageSegments = image.segments;
+            imagePhdr = image.phdr;
+            imageEntry = image.entry;
+          } else {
+            imageSegments = segments;
+            imagePhdr = phdr;
+            imageEntry = initialImageEntry;
+          }
+          current.imageId = error.imageId;
+          if (error.precompiledBases) {
+            setPrecompiledBases(error.precompiledBases);
+            current.precompiledBases = error.precompiledBases;
+          }
+          funcs.clear();
+          slot = 1;
+          loadImage();
+          initializeStack(imageEntry, error.argv, error.env);
+          processHooks.onExec?.(applicationName(error.imageId, error.argv));
+          pc = imageEntry;
         }
-        if (!(error instanceof ExecRequest)) throw error;
-        if (error.bytes) {
-          const image = loadElf(error.bytes.buffer);
-          imageSegments = image.segments;
-          imagePhdr = image.phdr;
-          imageEntry = image.entry;
-        } else {
-          imageSegments = segments;
-          imagePhdr = phdr;
-          imageEntry = initialImageEntry;
-        }
-        current.imageId = error.imageId;
-        if (error.precompiledBases) {
-          setPrecompiledBases(error.precompiledBases);
-          current.precompiledBases = error.precompiledBases;
-        }
-        funcs.clear();
-        slot = 1;
-        loadImage();
-        initializeStack(imageEntry, error.argv, error.env);
-        processHooks.onExec?.(applicationName(error.imageId, error.argv));
-        pc = imageEntry;
       }
+    } finally {
+      closeProcessPipes();
     }
   }
 
@@ -1417,6 +1651,11 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     registerView.setBigUint64(R.rax, 0n, true);
     registerView.setBigUint64(R.rip, instructionPc + 2n, true);
     if (childStack !== 0n) registerView.setBigUint64(R.rsp, childStack, true);
+    // The child inherits every descriptor, so count its pipe references
+    // before publishing the snapshot.
+    const inherited = new Map(current.fds);
+    for (const description of inherited.values())
+      if (isPipeDescriptor(description)) retainPipe(description);
     const snapshot = {
       process: {
         ...current,
@@ -1424,7 +1663,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         parentPid: current.pid,
         pages: new Map([...current.pages].map(([index, bytes]) => [index, bytes.slice()])),
         signalActions: new Map(current.signalActions),
-        fds: new Map(current.fds),
+        fds: inherited,
+        cloexec: new Set(current.cloexec ?? []),
         tty: {
           termios: { ...current.tty.termios, cc: [...current.tty.termios.cc] },
           line: [...current.tty.line],
@@ -1442,8 +1682,19 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       startPc: instructionPc + 2n,
     };
     const childStatus = new SharedArrayBuffer(8);
-    const pid = processHooks.fork(snapshot, childStatus, current.childSignal);
+    let pid;
+    try {
+      pid = processHooks.fork(snapshot, childStatus, current.childSignal);
+    } catch (error) {
+      for (const description of inherited.values())
+        if (isPipeDescriptor(description)) releasePipe(description);
+      throw error;
+    }
     if (pid > 0) current.children.set(pid, childStatus);
+    else {
+      for (const description of inherited.values())
+        if (isPipeDescriptor(description)) releasePipe(description);
+    }
     return BigInt(pid);
   }
 
@@ -1581,6 +1832,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       imagePhdr = phdr;
       if (snapshot) {
         current = snapshot.process;
+        current.cloexec ??= new Set();
         current.pages = new Map(snapshot.process.pages);
         filesystem.restore(snapshot.filesystem);
         new Uint8Array(memory.buffer, STATE, STATE_SIZE).set(snapshot.registers);

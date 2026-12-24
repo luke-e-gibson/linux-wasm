@@ -8,7 +8,7 @@ const STATE_SIZE = 4096;
 const MEMORY_PAGE_SIZE = 65536;
 export const INPUT_CAPACITY = 1 << 20;
 export const FILESYSTEM_BUFFER_CAPACITY = 16 << 20;
-const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 59n, 80n, 81n, 82n,
+const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 40n, 59n, 80n, 81n, 82n,
   83n, 84n, 87n, 89n, 217n, 235n, 257n, 258n, 261n, 262n, 263n, 267n, 269n, 280n]);
 const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
   r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
@@ -832,6 +832,74 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const result = writeFileDescription(description, bytes);
       return BigInt(result.error ?? result.length);
     }
+    if (nr === 40n) { // sendfile
+      const outFd = signed32(a), inFd = signed32(b);
+      const offsetPointer = c;
+      const outDescription = current.fds.get(outFd);
+      const inDescription = current.fds.get(inFd);
+      if (!outDescription || !inDescription) return -9n; // -EBADF
+      if (outDescription.kind === 'stdin' ||
+          (outDescription.kind === 'node' && (outDescription.flags & 3) === 0))
+        return -9n;
+      if ((inDescription.kind !== 'stdin' && inDescription.kind !== 'node') ||
+          (inDescription.kind === 'node' && (inDescription.flags & 3) === 1))
+        return -9n;
+
+      let sourceOffset = 0n;
+      if (offsetPointer !== 0n) {
+        sourceOffset = BigInt.asIntN(64, load(offsetPointer, 8));
+        if (sourceOffset < 0n) return -22n; // -EINVAL
+      } else if (inDescription.kind === 'node') {
+        sourceOffset = BigInt(inDescription.offset);
+      }
+      const count = get('r10');
+      const length = Number(count > 0x100000n ? 0x100000n : count);
+
+      let bytes;
+      if (inDescription.kind === 'stdin') {
+        bytes = Uint8Array.from(stdinIndex ? readTty(length) : []);
+      } else if (inDescription.kind === 'node') {
+        if (inDescription.node.type === 'file' && !inDescription.node.loaded) {
+          const loaded = loadLazyFile(inDescription.path, inDescription.node);
+          if (loaded.error !== undefined) return BigInt(loaded.error);
+        }
+        if (inDescription.node.type === 'directory') return -21n;
+        if (inDescription.node.type === 'device') {
+          bytes = inDescription.node.device === 'null'
+            ? new Uint8Array() : new Uint8Array(length);
+        } else {
+          const data = inDescription.node.data;
+          const offset = sourceOffset >= BigInt(data.length)
+            ? data.length : Number(sourceOffset);
+          bytes = data.slice(offset, Math.min(data.length, offset + length));
+          const accessed = timestampNow();
+          inDescription.node.atimeSec = accessed.seconds;
+          inDescription.node.atimeNsec = accessed.nanoseconds;
+        }
+      }
+
+      if (bytes.length === 0) return 0n;
+
+      let result;
+      if (outDescription.kind === 'stdout' || outDescription.kind === 'stderr') {
+        out(new TextDecoder().decode(bytes));
+        result = { length: bytes.length };
+      } else if (outDescription.kind === 'node') {
+        if (outDescription.node.type === 'file' && !outDescription.node.loaded) {
+          const loaded = loadLazyFile(outDescription.path, outDescription.node);
+          if (loaded.error !== undefined) return BigInt(loaded.error);
+        }
+        result = writeFileDescription(outDescription, bytes);
+      }
+      if (result.error !== undefined) return BigInt(result.error);
+      if (offsetPointer !== 0n) {
+        store(offsetPointer, 8,
+          BigInt.asUintN(64, sourceOffset + BigInt(result.length)));
+      } else if (inDescription.kind === 'node') {
+        inDescription.offset = Number(sourceOffset) + result.length;
+      }
+      return BigInt(result.length);
+    }
     if (nr === 217n) { // getdents64
       const description = current.fds.get(signed32(a));
       if (!description || description.kind !== 'node') return -9n;
@@ -1082,6 +1150,23 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       return 0n;
     }
     if (nr === 186n) return BigInt(current.pid); // gettid
+    if (nr === 200n) { // tkill
+      const tid = signed32(a), signal = signed32(b);
+      if (signal < 0 || signal > 64) return -22n; // -EINVAL
+      if (tid !== current.pid) return -3n; // -ESRCH (one thread per process)
+      if (signal === 0) return 0n;
+      if (current.signalMask & (1n << BigInt(signal - 1))) return 0n;
+      const action = current.signalActions.get(BigInt(signal));
+      const handler = action ? action[0] : 0n;
+      if (handler === 1n) return 0n; // SIG_IGN
+      if (handler === 0n) {
+        // Default actions: ignore/continue/stop signals that cannot be
+        // represented here; terminate for fatal signals.
+        if ([17, 18, 19, 20, 21, 22, 23, 28].includes(signal)) return 0n;
+        throw new Exit(128 + signal);
+      }
+      return 0n; // handlers are recorded but not yet invoked
+    }
     if (nr === 79n) { // getcwd
       const path = new TextEncoder().encode(`${current.cwd}\0`);
       if (b < BigInt(path.length)) return -34n; // -ERANGE

@@ -86,7 +86,9 @@ async function start() {
 
   // Fetch the .disk index first (it sits at the front of the file); the
   // executable's chunks and precache are range-fetched from the same file.
-  const disk = await fetchDiskIndex("/disk.disk");
+  const isLocalhost = window.location.hostname === "localhost";
+  const diskUrl = isLocalhost ? "/disk.disk" : "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUzcHSuQCwuERd8pP4L5kW3hlgHarfBbJcIUxV";
+  const disk = await fetchDiskIndex(diskUrl);
 
   // Boot bin/sh from the disk in an interactive shell, and connect the
   // terminal to it. Send every key, including control characters and tab,

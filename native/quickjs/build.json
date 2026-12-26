@@ -14,7 +14,7 @@
         {
             "condition": [ "precache === true" ],
             "type": "cmd",
-            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/qjs.elf"
+            "cmd": "node ${ROOT}/scripts/precache.mjs ${ROOT}/public/qjs.elf"
         }
     ],
     "artifacts": [

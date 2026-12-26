@@ -1,0 +1,25 @@
+{
+    "package": "busybox",
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "args": {}
+        },
+        {
+            "type": "copy",
+            "src": "out/busybox",
+            "dest": "${ROOT}/public/busybox"
+        },
+        {
+            "condition": [ "precache === true" ],
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/busybox"
+        }
+    ],
+    "artifacts": [
+        {
+            "file": "out/busybox"
+        }
+    ]
+}

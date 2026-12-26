@@ -1,0 +1,25 @@
+{
+    "package": "lua",
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "args": {}
+        },
+        {
+            "type": "copy",
+            "src": "out/lua",
+            "dest": "${ROOT}/public/lua"
+        },
+        {
+            "condition": [ "precache === true" ],
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/lua"
+        }
+    ],
+    "artifacts": [
+        {
+            "file": "out/lua"
+        }
+    ]
+}

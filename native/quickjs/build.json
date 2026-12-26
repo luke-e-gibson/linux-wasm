@@ -1,0 +1,25 @@
+{
+    "package": "quickjs",
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "args": {}
+        },
+        {
+            "type": "copy",
+            "src": "out/quickjs",
+            "dest": "${ROOT}/public/quickjs"
+        },
+        {
+            "condition": [ "precache === true" ],
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/quickjs"
+        }
+    ],
+    "artifacts": [
+        {
+            "file": "out/quickjs"
+        }
+    ]
+}

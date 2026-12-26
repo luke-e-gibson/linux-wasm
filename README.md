@@ -165,6 +165,10 @@ pnpm clean:native
 pnpm clean:native --dry-run
 ```
 
+Apart from the progress bar and current step, interactive terminals show a
+dimmed ghost console below the bar containing the latest output from the running
+Docker build or command.
+
 `--force` rebuilds even when artifacts and the lock are current, `--dry-run`
 prints the plan, and `--define key=value` sets variables for step conditions.
 `--verbose` streams Docker and command output. The tool also supports
@@ -181,6 +185,14 @@ pnpm precompile public/lua.elf -o public
 
 The command writes a `.precache` bundle and updates `public/disk.json`. Use
 `-o` to choose an output directory; it defaults to `public/`.
+
+Precompilation runs in parallel using worker threads. It defaults to up to 8
+threads based on CPU count; override with `-j <threads>` or the
+`PRECACHE_JOBS` / `JOBS` environment variable:
+
+```powershell
+pnpm precompile public/busybox.elf -o public -j 8
+```
 
 ## Tests
 

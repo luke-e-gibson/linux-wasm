@@ -732,6 +732,20 @@ function planPackage(root, pkg, opts) {
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
+const ANSI_PATTERN =
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+function stripAnsi(text) {
+  return String(text).replace(ANSI_PATTERN, '');
+}
+
+function sanitizeGhostLine(text) {
+  return stripAnsi(text)
+    .replace(/\t/g, '  ')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+    .trimEnd();
+}
+
 class Progress {
   constructor(total, mode) {
     this.total = total;
@@ -742,11 +756,21 @@ class Progress {
     this.spinner = 0;
     this.timer = null;
     this.rendered = false;
+    this.drawnLines = 0;
+    this.active = false;
+    this.ghostLines = [];
+    this.currentLine = '';
+    this.previewLines = [];
   }
 
   get barWidth() {
     const columns = process.stdout.columns || 80;
     return Math.max(10, Math.min(28, columns - 56));
+  }
+
+  get maxGhostLines() {
+    const rows = process.stdout.rows || 24;
+    return Math.max(0, Math.min(4, rows - 3));
   }
 
   bar() {
@@ -764,19 +788,92 @@ class Progress {
     return `[${this.bar()}] ${String(percent).padStart(3)}% (${this.done}/${this.total})${label}`;
   }
 
+  clearBlock() {
+    if (this.mode !== 'tty' || this.drawnLines === 0) {
+      this.drawnLines = 0;
+      return;
+    }
+    const up = this.drawnLines - 1;
+    process.stdout.write(up > 0 ? `\r\x1b[${up}A\x1b[J` : '\r\x1b[J');
+    this.drawnLines = 0;
+  }
+
   render(animated = true) {
     if (this.mode !== 'tty') return;
     const columns = process.stdout.columns || 80;
     let text = this.line(animated);
     if (text.length > columns - 1) text = `${text.slice(0, Math.max(0, columns - 2))}…`;
-    process.stdout.write(`\r\x1b[2K${text}`);
+    const block = [text];
+    const prefix = '  │ ';
+    for (const ghost of this.previewLines) {
+      const max = Math.max(0, columns - 1 - prefix.length);
+      const clipped = ghost.length > max
+        ? `${ghost.slice(0, Math.max(0, max - 1))}…`
+        : ghost;
+      block.push(`\x1b[2m${prefix}${clipped}\x1b[0m`);
+    }
+    this.clearBlock();
+    let output = '';
+    block.forEach((line, index) => {
+      output += index === 0 ? `\r\x1b[2K${line}` : `\n\r\x1b[2K${line}`;
+    });
+    process.stdout.write(output);
+    this.drawnLines = block.length;
     this.rendered = true;
+  }
+
+  commitGhostLine(line) {
+    const clean = sanitizeGhostLine(line);
+    if (!clean.trim()) return;
+    this.ghostLines.push(clean);
+    const limit = this.maxGhostLines;
+    if (limit <= 0) {
+      this.ghostLines = [];
+      return;
+    }
+    while (this.ghostLines.length > limit) this.ghostLines.shift();
+  }
+
+  refreshPreview() {
+    if (this.maxGhostLines <= 0) {
+      this.previewLines = [];
+      return;
+    }
+    const preview = [...this.ghostLines];
+    const current = sanitizeGhostLine(this.currentLine);
+    if (current.trim()) preview.push(current);
+    this.previewLines = preview.slice(-this.maxGhostLines);
+  }
+
+  pushOutput(chunk) {
+    if (this.mode !== 'tty' || !this.active) return;
+    const text = stripAnsi(String(chunk)).replace(/\r\n/g, '\n');
+    for (let index = 0; index < text.length; index++) {
+      const ch = text[index];
+      if (ch === '\n') {
+        this.commitGhostLine(this.currentLine);
+        this.currentLine = '';
+      } else if (ch === '\r') {
+        this.currentLine = '';
+      } else {
+        this.currentLine += ch;
+        if (this.currentLine.length > 4096) {
+          this.currentLine = this.currentLine.slice(-4096);
+        }
+      }
+    }
+    this.refreshPreview();
+    this.render();
   }
 
   startStep(label) {
     this.label = label;
     this.startedAt = Date.now();
     this.spinner = 0;
+    this.active = true;
+    this.ghostLines = [];
+    this.currentLine = '';
+    this.previewLines = [];
     if (this.mode === 'tty') {
       this.render();
       this.timer = setInterval(() => {
@@ -791,10 +888,14 @@ class Progress {
 
   finishStep(label, elapsedSeconds) {
     this.stopTimer();
+    this.active = false;
     this.done++;
     const message = `✓ ${label} (${elapsedSeconds.toFixed(1)}s)`;
     if (this.mode === 'tty') {
-      if (this.rendered) process.stdout.write('\r\x1b[2K');
+      this.clearBlock();
+      this.ghostLines = [];
+      this.currentLine = '';
+      this.previewLines = [];
       this.rendered = false;
       console.log(message);
     } else {
@@ -805,10 +906,11 @@ class Progress {
 
   log(message) {
     if (this.mode === 'tty') {
-      if (this.rendered || this.timer) process.stdout.write('\r\x1b[2K');
+      const hadActive = this.active;
+      this.clearBlock();
       this.rendered = false;
       console.log(message);
-      if (this.timer) this.render();
+      if (hadActive) this.render();
     } else {
       console.log(message);
     }
@@ -823,8 +925,9 @@ class Progress {
 
   finish() {
     this.stopTimer();
+    this.active = false;
     if (this.mode === 'tty') {
-      if (this.rendered) process.stdout.write('\r\x1b[2K');
+      this.clearBlock();
       this.rendered = false;
     } else if (this.mode === 'plain' && this.total > 0) {
       this.done = this.total;
@@ -835,10 +938,9 @@ class Progress {
 
   abort() {
     this.stopTimer();
-    if (this.mode === 'tty' && this.rendered) {
-      process.stdout.write('\r\x1b[2K');
-      this.rendered = false;
-    }
+    this.active = false;
+    this.clearBlock();
+    this.rendered = false;
   }
 }
 
@@ -900,13 +1002,16 @@ function runProcess(command, args, options) {
       output += chunk.toString();
       if (output.length > 65536) output = output.slice(output.length - 65536);
     };
+    const streamOutput = options.verbose && options.progress?.mode !== 'tty';
     child.stdout?.on('data', (chunk) => {
       record(chunk);
-      if (options.verbose) process.stdout.write(chunk);
+      options.onOutput?.(chunk);
+      if (streamOutput) process.stdout.write(chunk);
     });
     child.stderr?.on('data', (chunk) => {
       record(chunk);
-      if (options.verbose) process.stderr.write(chunk);
+      options.onOutput?.(chunk);
+      if (streamOutput) process.stderr.write(chunk);
     });
     child.on('error', (error) => {
       const err = new Error(`failed to start "${command}": ${error.message}`);
@@ -925,7 +1030,7 @@ function runProcess(command, args, options) {
   });
 }
 
-async function executeDocker(plan, step, root, opts) {
+async function executeDocker(plan, step, root, opts, progress) {
   const { pkg, vars } = plan;
   const context = resolve(pkg.dir, interpolate(step.context ?? '.', vars, `${pkg.name} Dockerfile context`));
   const output = resolve(pkg.dir, interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`));
@@ -946,12 +1051,14 @@ async function executeDocker(plan, step, root, opts) {
     cwd: pkg.dir,
     env: { ...process.env, ROOT: root, PACKAGE: pkg.name },
     verbose: opts.verbose,
+    progress,
+    onOutput: (chunk) => progress?.pushOutput(chunk),
   });
 }
 
-async function executeStep(plan, step, root, opts) {
+async function executeStep(plan, step, root, opts, progress) {
   if (step.type === 'Dockerfile') {
-    await executeDocker(plan, step, root, opts);
+    await executeDocker(plan, step, root, opts, progress);
     return;
   }
   if (step.type === 'copy') {
@@ -980,6 +1087,8 @@ async function executeStep(plan, step, root, opts) {
       env,
       shell: true,
       verbose: opts.verbose,
+      progress,
+      onOutput: (chunk) => progress?.pushOutput(chunk),
     });
   }
 }
@@ -1163,7 +1272,7 @@ async function main() {
       progress.startStep(task.label);
       const stepStart = Date.now();
       if (task.step) {
-        await executeStep(task.plan, task.step, opts.root, opts);
+        await executeStep(task.plan, task.step, opts.root, opts, progress);
       }
       const elapsed = (Date.now() - stepStart) / 1000;
       progress.finishStep(task.label, elapsed);

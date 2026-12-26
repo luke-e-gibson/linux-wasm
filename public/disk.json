@@ -28,7 +28,11 @@
         "usr/bin/qjs": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/qjs.elf" }
+            "contents": { "type": "fetch", "url": "/qjs.elf" },
+            "precached": {
+                "url": "/qjs.elf.precache",
+                "hash": "c9d430d332a11489ce236e551bf80023e6cb0f49639bcbe3b346ef17bbe5992b"
+            }
         }
     }
 }

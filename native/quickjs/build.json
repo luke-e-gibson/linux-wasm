@@ -18,8 +18,8 @@
         }
     ],
     "artifacts": [
-        {
-            "file": "out/quickjs"
-        }
+        { "file": "out/quickjs" },
+        { "file": "public/quickjs" },
+        { "file": "public/quickjs.precache" }
     ]
 }

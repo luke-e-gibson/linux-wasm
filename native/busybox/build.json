@@ -18,8 +18,8 @@
         }
     ],
     "artifacts": [
-        {
-            "file": "out/busybox"
-        }
+        { "file": "out/busybox" },
+        { "file": "public/busybox" },
+        { "file": "public/busybox.precache" }
     ]
 }

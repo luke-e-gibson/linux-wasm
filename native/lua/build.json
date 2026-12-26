@@ -18,8 +18,8 @@
         }
     ],
     "artifacts": [
-        {
-            "file": "out/lua"
-        }
+        { "file": "out/lua" },
+        { "file": "public/lua" },
+        { "file": "public/lua.precache" }
     ]
 }

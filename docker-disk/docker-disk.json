@@ -1,0 +1,6 @@
+{
+    "type": "oci-image-builder",
+    "oci": {
+        "path": "out/image.tar"
+    }
+}

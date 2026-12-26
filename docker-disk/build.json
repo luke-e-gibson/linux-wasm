@@ -1,0 +1,11 @@
+{
+    "package": "docker-image",
+    "build": [
+        {
+            "type": "cmd",
+            "cmd": "docker buildx build -f image.Dockerfile --output type=oci,dest=out/image.tar ."
+        }
+    ],
+    "artifacts": [
+    ]
+}

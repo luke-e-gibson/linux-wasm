@@ -11,11 +11,6 @@
                 "hash": "7c04d68dd2b69dda6bc997fb50d684f164e12e07dd982ec8ece8af0ee478d901"
             }
         },
-        "usr/bin/hello": {
-            "type": "file",
-            "mode": 493,
-            "contents": { "type": "fetch", "url": "/hello.elf" }
-        },
         "usr/bin/lua": {
             "type": "file",
             "mode": 493,

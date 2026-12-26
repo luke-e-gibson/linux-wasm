@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Native package build automation driven by native/<package>/build.json.
+// Native package build automation driven by build.json files found anywhere
+// under the project root (for example native/<package>/build.json).
 //
 // Usage:
 //   node scripts/build-native.mjs [packages...] [options]
@@ -38,7 +39,8 @@ const HELP = `Usage:
   node scripts/build-native.mjs [packages...] [options]
   node scripts/build-native.mjs clean [packages...] [options]
 
-Builds native packages described by native/<package>/build.json. A package is
+Builds native packages described by a build.json anywhere under the project
+root (for example native/<package>/build.json or docker-disk/build.json). A package is
 skipped only when every artifact is present and build.lock matches the package
 inputs (build.json, Dockerfile, and other package files). Rebuilds are forced
 when inputs change, artifacts are missing, or --force is passed.
@@ -224,19 +226,34 @@ function loadPackage(root, dir) {
   return { name, dir, configPath, steps, artifactFiles };
 }
 
+// Directories never scanned for packages: version-control internals and
+// installed dependencies (whose build.json files use other schemas).
+// Symlinked directories are not followed, so scanning cannot loop.
+const IGNORED_SCAN_DIRS = new Set(['.git', 'node_modules']);
+
 function discoverPackages(root) {
-  const nativeDir = join(root, 'native');
-  if (!existsSync(nativeDir)) {
-    throw new CliError(`native directory not found under ${root}`);
-  }
   const packages = [];
-  for (const entry of readdirSync(nativeDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const dir = join(nativeDir, entry.name);
-    if (!existsSync(join(dir, 'build.json'))) continue;
-    packages.push(loadPackage(root, dir));
+  const walk = (dir) => {
+    const entries = readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (IGNORED_SCAN_DIRS.has(entry.name)) continue;
+        walk(join(dir, entry.name));
+      } else if (entry.isFile() && entry.name === 'build.json') {
+        packages.push(loadPackage(root, dir));
+      }
+    }
+  };
+  walk(root);
+  packages.sort((a, b) => a.name.localeCompare(b.name) || a.dir.localeCompare(b.dir));
+  for (let i = 1; i < packages.length; i++) {
+    if (packages[i].name === packages[i - 1].name) {
+      throw new CliError(
+        `duplicate package name "${packages[i].name}": ` +
+        `${packages[i - 1].configPath} and ${packages[i].configPath}`);
+    }
   }
-  packages.sort((a, b) => a.name.localeCompare(b.name));
   return packages;
 }
 
@@ -1176,7 +1193,7 @@ async function main() {
   }
   const packages = discoverPackages(opts.root);
   if (packages.length === 0) {
-    throw new CliError(`no native/*/build.json packages found under ${opts.root}`);
+    throw new CliError(`no build.json packages found anywhere under ${opts.root}`);
   }
 
   let selected;

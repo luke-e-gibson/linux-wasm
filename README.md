@@ -9,7 +9,7 @@ A precompiled demo is available here: [Demo](https://wlinux.lukegibson.dev), thi
 
 ## Syscalls
 
-The runtime implements **72 x86-64 Linux syscall numbers** in
+The runtime implements **73 x86-64 Linux syscall numbers** in
 `src/runtime/guest.ts` (some are minimal stubs or only support the flags
 needed by BusyBox). Implemented calls:
 
@@ -24,7 +24,7 @@ needed by BusyBox). Implemented calls:
 - **Files, pipes, and descriptors:** `read(0)`, `write(1)`, `open(2)`,
   `close(3)`, `stat(4)`, `fstat(5)`, `lstat(6)`, `poll(7)`, `lseek(8)`,
   `readv(19)`, `writev(20)`, `access(21)`, `pipe(22)`, `dup(32)`, `dup2(33)`,
-  `sendfile(40)`, `fcntl(72)`, `rename(82)`, `mkdir(83)`, `rmdir(84)`,
+  `sendfile(40)`, `socket(41)`, `fcntl(72)`, `rename(82)`, `mkdir(83)`, `rmdir(84)`,
   `unlink(87)`, `readlink(89)`, `getdents64(217)`, `utimes(235)`, `openat(257)`,
   `mkdirat(258)`, `futimesat(261)`, `newfstatat(262)`, `unlinkat(263)`,
   `readlinkat(267)`, `faccessat(269)`, `utimensat(280)`, `dup3(292)`,
@@ -54,7 +54,7 @@ common Linux binaries:
 | Time and scheduling | `time(201)`, `clock_getres(229)`, `clock_nanosleep(230)`, `getitimer(36)`, `setitimer(38)`, `alarm(37)`, `sched_yield(24)`, `sched_getaffinity(204)`, `sched_setaffinity(203)`, `getrusage(98)`, `times(100)` | Timeouts, CPU counts (`nproc`), cooperative scheduling, resource usage reporting, and libc/runtime timing. |
 | Limits and resource queries | `getrlimit(97)`, `setrlimit(160)`, `prlimit64(302)` | Allocators, runtimes, and utilities that probe stack size, file-descriptor limits, and memory limits. |
 | Event loops and async I/O | `select(23)`, `pselect6(270)`, `ppoll(271)`, `epoll_create1(291)`, `epoll_ctl(233)`, `epoll_wait(232)`, `eventfd2(290)`, `timerfd_create(283)`, `timerfd_settime(286)`, `signalfd4(289)` | Event-driven programs, servers, shells, and runtimes that wait on multiple descriptors, timers, or signals. |
-| Sockets and IPC | `socket(41)`, `socketpair(53)`, `bind(49)`, `listen(50)`, `accept(43)`, `accept4(288)`, `connect(42)`, `sendto(44)`, `recvfrom(45)`, `sendmsg(46)`, `recvmsg(47)`, `shutdown(48)`, `setsockopt(54)`, `getsockopt(55)` | Local IPC (`AF_UNIX`/`socketpair`) and networking. The browser runtime would need a backend for TCP/UDP, for example over WebSockets or a proxy. |
+| Sockets and IPC | `socketpair(53)`, `bind(49)`, `listen(50)`, `accept(43)`, `accept4(288)`, `connect(42)`, `sendto(44)`, `recvfrom(45)`, `sendmsg(46)`, `recvmsg(47)`, `shutdown(48)`, `setsockopt(54)`, `getsockopt(55)` | Local IPC (`AF_UNIX`/`socketpair`) and networking. `socket(41)` only allocates an unconnected descriptor (AF_UNIX/AF_INET/AF_INET6); the browser runtime would need a backend for TCP/UDP, for example over WebSockets or a proxy. |
 | Process creation details | `vfork(58)`, `waitid(247)`, `close_range(436)`, `execveat(322)`, `pidfd_open(434)`, `pidfd_send_signal(424)` | Modern libc `posix_spawn`/`system`, status APIs, and descriptor cleanup during spawn. |
 | Identity and capabilities | `getgroups(115)`, `setgroups(116)`, `getresuid(118)`, `getresgid(120)`, `setresuid(117)`, `setresgid(119)`, `capget(125)`, `capset(126)` | Programs that inspect or drop supplementary groups and capabilities. |
 | Special filesystems and devices | Dynamic `/proc` (maps, status, cpuinfo, meminfo), `/dev/urandom`, `memfd_create(319)` | `ps`, `top`, `free`, runtimes that inspect `/proc/self`, and programs that need anonymous in-memory files. |
@@ -137,9 +137,12 @@ pnpm build-remill
 
 ## Native package build automation
 
-Native packages under `native/*/build.json` can be built with the interactive
-CLI. It shows a progress bar with the package and step currently running and
-writes a `native/<package>/build.lock` file after each successful build.
+Native packages described by a `build.json` anywhere in the project (for
+example `native/*/build.json` or `docker-disk/build.json`) can be built with
+the interactive CLI, which recursively scans the project root for packages.
+It shows a progress bar with the package and step currently running and
+writes a `build.lock` file next to each package's `build.json` after each
+successful build.
 
 A package is skipped only when:
 

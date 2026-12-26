@@ -40,7 +40,16 @@ type PipeDescriptor = {
   buffer: SharedArrayBuffer;
   nonblock: boolean;
 };
-type FileDescriptor = NodeDescriptor | StdioDescriptor | PipeDescriptor;
+type SocketDescriptor = {
+  kind: 'socket';
+  domain: number;
+  type: number; // SOCK_STREAM, SOCK_DGRAM, ... without SOCK_NONBLOCK/SOCK_CLOEXEC
+  protocol: number;
+  nonblock: boolean;
+  ino: number;
+};
+type FileDescriptor = NodeDescriptor | StdioDescriptor | PipeDescriptor |
+  SocketDescriptor;
 type Termios = {
   iflag: number;
   oflag: number;
@@ -220,6 +229,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     },
   });
   let nextPipeIno = 1;
+  let nextSocketIno = 1;
   let current = makeProcess(1, 0);
 
   const page = (a) => {
@@ -727,6 +737,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     }
     if (description.kind === 'pipe-read')
       return readPipe(description, address, length);
+    if (description.kind === 'socket') return { error: -107 }; // -ENOTCONN
     if (description.kind !== 'node') return { error: -9 };
     if (description.node.type === 'file' && !description.node.loaded) {
       const loaded = loadLazyFile(description.path, description.node);
@@ -918,6 +929,35 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       store(a + 4n, 4, BigInt(writeFd));
       return 0n;
     }
+    if (nr === 41n) { // socket: allocates an unconnected socket; there is no
+      // bind/connect/accept backend yet, so peers cannot be reached.
+      const domain = signed32(a);
+      const type = signed32(b);
+      const protocol = signed32(c);
+      // SOCK_NONBLOCK/SOCK_CLOEXEC share the values of O_NONBLOCK/O_CLOEXEC.
+      const baseType = type & 0xf; // SOCK_TYPE_MASK
+      if (![1, 2, 10].includes(domain)) return -97n; // -EAFNOSUPPORT (AF_UNIX/AF_INET/AF_INET6 only)
+      if (type < 0 || (type & ~(0xf | O_NONBLOCK | O_CLOEXEC)) !== 0) return -22n; // -EINVAL
+      // SOCK_STREAM/SOCK_DGRAM/SOCK_RAW/SOCK_SEQPACKET (RAW is DGRAM-like for AF_UNIX)
+      if (![1, 2, 3, 5].includes(baseType)) return -94n; // -ESOCKTNOSUPPORT
+      if (domain === 1) { // AF_UNIX
+        if (protocol < 0) return -93n; // -EPROTONOSUPPORT
+      } else {
+        if (protocol < 0 || (baseType !== 3 && protocol > 262)) return -22n; // -EINVAL
+        if (baseType === 3) { // SOCK_RAW requires an IP protocol number
+          if (protocol === 0) return -93n; // -EPROTONOSUPPORT
+        } else if (protocol !== 0 &&
+            protocol !== (baseType === 1 ? 6 : baseType === 2 ? 17 : 0)) // IPPROTO_TCP/UDP
+          return -93n; // -EPROTONOSUPPORT
+      }
+      const fd = allocateFd();
+      current.fds.set(fd, {
+        kind: 'socket', domain, type: baseType, protocol,
+        nonblock: (type & O_NONBLOCK) !== 0, ino: nextSocketIno++,
+      });
+      if (type & O_CLOEXEC) current.cloexec.add(fd);
+      return BigInt(fd);
+    }
     if (nr === 2n || nr === 257n) { // open, openat
       const dirfd = nr === 2n ? -100 : signed32(a);
       const pathPointer = nr === 2n ? a : b;
@@ -1001,6 +1041,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         const result = writePipe(description, bytes);
         return BigInt(result.error ?? result.length);
       }
+      if (description.kind === 'socket') return -107n; // -ENOTCONN
       if (description.kind !== 'node') return -9n;
       if (description.node.type === 'file' && !description.node.loaded) {
         const loaded = loadLazyFile(description.path, description.node);
@@ -1026,6 +1067,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         const result = writePipe(description, bytes);
         return BigInt(result.error ?? result.length);
       }
+      if (description.kind === 'socket') return -107n; // -ENOTCONN
       if (description.kind !== 'node') return -9n;
       if (description.node.type === 'file' && !description.node.loaded) {
         const loaded = loadLazyFile(description.path, description.node);
@@ -1167,7 +1209,12 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const description = current.fds.get(signed32(a));
       if (!description) return -9n;
       const node = description.kind === 'node' ? description.node
-        : isPipeDescriptor(description) ? {
+        : description.kind === 'socket' ? {
+          ino: description.ino,
+          type: 'socket',
+          mode: 0o140777, // S_IFSOCK | 0777
+          data: null,
+        } : isPipeDescriptor(description) ? {
           ino: pipeControl(description)[PIPE_INO],
           type: 'fifo',
           mode: 0o10600,
@@ -1247,10 +1294,12 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       if (command === 3) {
         if (description.kind === 'node') return BigInt(description.flags);
         if (isPipeDescriptor(description)) return BigInt(description.nonblock ? O_NONBLOCK : 0);
+        if (description.kind === 'socket')
+          return BigInt((description.nonblock ? O_NONBLOCK : 0) | 2); // O_RDWR
         return 0n;
       }
       if (command === 4) {
-        if (isPipeDescriptor(description))
+        if (isPipeDescriptor(description) || description.kind === 'socket')
           description.nonblock = (Number(c) & O_NONBLOCK) !== 0;
         return 0n;
       }

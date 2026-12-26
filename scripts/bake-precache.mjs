@@ -228,7 +228,7 @@ function discoverBinary(hostPath, relativePath) {
   };
 }
 
-function discoverFromModule(plan, bytes, tasks, planIndex) {
+function discoverFromModule(plan, bytes, state, enqueue) {
   const module = new WebAssembly.Module(bytes);
   for (const { name: imported } of WebAssembly.Module.imports(module)) {
     const match = imported.match(/^sub_([0-9a-f]+)$/);
@@ -239,8 +239,8 @@ function discoverFromModule(plan, bytes, tasks, planIndex) {
       throw new Error('function bases exceed the wasm32 runtime memory limit');
     const targetName = plan.functions.get(target) || `sub_${match[1]}`;
     plan.functions.set(target, targetName);
-    tasks.push({
-      planIndex,
+    enqueue(state, {
+      planIndex: state.planIndex,
       binary: plan.path,
       address: target,
       name: targetName,
@@ -250,9 +250,15 @@ function discoverFromModule(plan, bytes, tasks, planIndex) {
 }
 
 function compileAll(plans, jobs) {
-  const tasks = [];
+  const states = plans.map((plan, planIndex) => ({
+    plan,
+    planIndex,
+    pending: [],
+  }));
+  let totalTasks = 0;
   for (let planIndex = 0; planIndex < plans.length; planIndex++) {
     const plan = plans[planIndex];
+    const state = states[planIndex];
     const ordered = [...plan.functions].sort(([left], [right]) =>
       left < right ? -1 : left > right ? 1 : 0);
     if (!ordered.length) continue;
@@ -260,7 +266,7 @@ function compileAll(plans, jobs) {
       throw new Error(`${plan.relativePath}: too many functions for wasm32 memory`);
     for (let index = 0; index < ordered.length; index++) {
       const [address, name] = ordered[index];
-      tasks.push({
+      state.pending.push({
         planIndex,
         binary: plan.path,
         address,
@@ -268,15 +274,19 @@ function compileAll(plans, jobs) {
         memoryBase: (index + 1) * SLOT,
       });
     }
+    totalTasks += ordered.length;
   }
-  if (!tasks.length) return Promise.resolve();
+  if (!totalTasks) return Promise.resolve();
 
-  const workerCount = Math.min(jobs, tasks.length);
+  const workerCount = Math.min(jobs, totalTasks);
+  const workStates = states.filter((state) => state.pending.length > 0);
   return new Promise((resolvePromise, rejectPromise) => {
     const workers = [];
     const idle = [];
     const busy = new Map();
-    let nextTask = 0;
+    const primary = new Map();
+    const unclaimed = [...workStates];
+    let completed = 0;
     let active = 0;
     let settled = false;
     let shuttingDown = false;
@@ -297,6 +307,41 @@ function compileAll(plans, jobs) {
       settled = true;
       cleanupWorkers().then(() => rejectPromise(error));
     };
+    const enqueue = (state, task) => {
+      state.pending.push(task);
+      totalTasks++;
+    };
+    const planComplete = (state) =>
+      state.plan.done >= state.plan.functions.size;
+    // Each application gets one dedicated worker first. Once every application
+    // has a worker, remaining workers are helpers for the largest pending queue.
+    const primaryFor = (worker) => {
+      let state = primary.get(worker);
+      if (state && planComplete(state)) {
+        state = null;
+        primary.set(worker, null);
+      }
+      if (!state && unclaimed.length > 0) {
+        state = unclaimed.shift();
+        primary.set(worker, state);
+      } else if (state === undefined) {
+        primary.set(worker, null);
+      }
+      return state;
+    };
+    const pickTask = (worker) => {
+      const primaryState = primaryFor(worker);
+      if (primaryState && primaryState.pending.length > 0) {
+        return { state: primaryState, task: primaryState.pending.shift() };
+      }
+      let best = null;
+      for (const state of workStates) {
+        if (state.pending.length === 0) continue;
+        if (!best || state.pending.length > best.pending.length) best = state;
+      }
+      if (!best) return null;
+      return { state: best, task: best.pending.shift() };
+    };
     const report = (plan, force) => {
       const total = plan.functions.size;
       if (!total) return;
@@ -306,7 +351,7 @@ function compileAll(plans, jobs) {
       lastOutput = now;
       const name = plan.relativePath;
       const percent = Math.floor(done * 100 / total);
-      const line = `  ${name}: ${done}/${total} (${percent}%)`;
+      const line = `  ${completed}/${totalTasks}(${Math.floor(completed * 100 / totalTasks)}%) ${name} ${done}/${total} (${percent}%)`;
       if (done >= total) {
         process.stdout.write(`\r\x1b[2K${line}\n`);
         plan.printed = true;
@@ -315,13 +360,16 @@ function compileAll(plans, jobs) {
       }
     };
     const pump = () => {
-      while (idle.length > 0 && nextTask < tasks.length) {
-        const worker = idle.pop();
-        const task = tasks[nextTask++];
-        busy.set(worker, task);
+      if (settled) return;
+      while (idle.length > 0) {
+        const worker = idle[idle.length - 1];
+        const choice = pickTask(worker);
+        if (!choice) break;
+        idle.pop();
+        busy.set(worker, choice);
         active++;
         try {
-          worker.postMessage(task);
+          worker.postMessage(choice.task);
         } catch (error) {
           busy.delete(worker);
           active--;
@@ -329,15 +377,19 @@ function compileAll(plans, jobs) {
           return;
         }
       }
-      if (!settled && nextTask >= tasks.length && active === 0) finish();
+      if (!settled && active === 0 &&
+          workStates.every((state) => state.pending.length === 0)) {
+        finish();
+      }
     };
     const handleMessage = (worker, message) => {
       if (settled) return;
-      const task = busy.get(worker);
-      if (!task) return;
+      const assignment = busy.get(worker);
+      if (!assignment) return;
+      const { task, state } = assignment;
       busy.delete(worker);
       active--;
-      const plan = plans[task.planIndex];
+      const plan = state.plan;
       try {
         if (!message.ok) {
           plan.failures.push({
@@ -348,7 +400,7 @@ function compileAll(plans, jobs) {
             ? message.bytes
             : new Uint8Array(message.bytes);
           try {
-            discoverFromModule(plan, bytes, tasks, task.planIndex);
+            discoverFromModule(plan, bytes, state, enqueue);
           } catch (error) {
             plan.failures.push({
               address: task.address, name: task.name,
@@ -368,6 +420,7 @@ function compileAll(plans, jobs) {
           message: error instanceof Error ? error.message : String(error),
         });
       }
+      completed++;
       plan.done++;
       report(plan, plan.done >= plan.functions.size);
       idle.push(worker);

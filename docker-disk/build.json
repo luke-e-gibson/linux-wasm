@@ -1,5 +1,6 @@
 {
     "package": "docker-image",
+    "dependsOn": ["precache"],
     "build": [
         {
             "type": "cmd",
@@ -11,7 +12,7 @@
         },
         {
             "type": "cmd",
-            "cmd": "node --experimental-strip-types ${ROOT}/scripts/bake-precache.mjs"
+            "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake"
         },
         {
             "type": "cmd",

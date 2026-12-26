@@ -1,0 +1,14 @@
+{
+    "package": "precache",
+    "dependsOn": ["remill"],
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "output": null,
+            "tags": ["precache-bake"],
+            "args": { "JOBS": "${JOBS}" }
+        }
+    ],
+    "artifacts": []
+}

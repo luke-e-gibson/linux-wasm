@@ -224,6 +224,23 @@ or `--dry-run` to control it. `build-disk` automatically picks up a sibling
 part of `pnpm build:native docker-image` with the interactive build tool's
 progress bar and ghost console.
 
+A native C++ implementation of the precache baker lives in `native/precache/`.
+It links the native Remill lifter and LLVM WebAssembly backend and runs one
+worker process per compilation thread. Build and run it with Docker (on
+Windows, mount the repository at `/work`):
+
+```powershell
+docker build -t precache-bake native/precache
+docker run --rm -v "${PWD}:/work" -w /work precache-bake
+# or, through the package build tool:
+pnpm build:native precache
+docker run --rm -v "${PWD}:/work" -w /work precache-bake --only usr/bin
+```
+
+It accepts the same options (`-o`, `-j`, `--only`, `--dry-run`, `--strict`)
+and additionally `--assets <dir>` (default `/opt/precache-assets` in the
+image). The image bakes in `amd64.bc` and `builtins.a`.
+
 ## Tests
 
 Test files live in `tests/` and are run with Node.js TypeScript support:

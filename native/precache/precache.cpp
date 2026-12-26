@@ -338,6 +338,18 @@ static std::string jsonQuote(std::string_view text) {
   return out;
 }
 
+static bool debugEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("PRECACHE_DEBUG");
+    return value && *value;
+  }();
+  return enabled;
+}
+
+static void debugLog(const std::string &message) {
+  if (debugEnabled()) std::cerr << "[debug] " << message << std::endl;
+}
+
 // ---------------------------------------------------------------------------
 // ELF parsing and function discovery
 // ---------------------------------------------------------------------------
@@ -1089,6 +1101,7 @@ static bool lowerFP80(Module &module) {
           needsLowering |= containsFP80(operand->getType(), visited);
       }
   if (!needsLowering) return false;
+  debugLog("fp80 collect");
   LLVMContext &ctx = module.getContext();
   FP80TypeRemapper types(ctx, module.getDataLayout());
   ValueToValueMapTy values;
@@ -1105,6 +1118,8 @@ static bool lowerFP80(Module &module) {
   for (GlobalVariable &source : module.globals()) sourceGlobals.push_back(&source);
   for (GlobalAlias &source : module.aliases()) sourceAliases.push_back(&source);
   for (GlobalIFunc &source : module.ifuncs()) sourceIFuncs.push_back(&source);
+  debugLog("fp80 sources f=" + std::to_string(sourceFunctions.size()) +
+           " g=" + std::to_string(sourceGlobals.size()));
 
   for (Function *source : sourceFunctions) {
     std::string name = source->getName().str();
@@ -1143,6 +1158,7 @@ static bool lowerFP80(Module &module) {
     functions.emplace_back(source, target);
     replacedFunctions.push_back(source);
   }
+  debugLog("fp80 functions mapped=" + std::to_string(functions.size()));
   for (GlobalVariable *source : sourceGlobals) {
     std::string name = source->getName().str();
     source->setName(name + ".fp80.original");
@@ -1174,6 +1190,7 @@ static bool lowerFP80(Module &module) {
     values[source] = target;
     ifuncs.emplace_back(source, target);
   }
+  debugLog("fp80 map constants");
   SmallPtrSet<Constant *, 32> mappedConstants;
   for (GlobalVariable *source : sourceGlobals)
     if (source->hasInitializer())
@@ -1199,13 +1216,14 @@ static bool lowerFP80(Module &module) {
     target->setResolver(cast<Constant>(
         MapValue(source->getResolver(), values, RF_None, &types)));
 
+  debugLog("fp80 clone funcs");
   for (auto [source, target] : functions) {
-    CloneFunctionAttributesInto(target, source, values, true, &types);
     auto targetArg = target->arg_begin();
     for (Argument &argument : source->args()) {
       targetArg->setName(argument.getName());
       values[&argument] = &*targetArg++;
     }
+    CloneFunctionAttributesInto(target, source, values, true, &types);
     if (!source->isDeclaration()) {
       SmallVector<ReturnInst *, 8> returns;
       CloneFunctionInto(target, source, values,
@@ -1213,8 +1231,10 @@ static bool lowerFP80(Module &module) {
                         ".fp80", nullptr, &types);
     }
   }
+  debugLog("fp80 insert helpers");
   Function *toDouble = makeFP80ToDouble(module);
   Function *toFP80 = makeDoubleToFP80(module);
+  debugLog("fp80 rewrite instructions");
   for (auto [source, target] : functions)
     for (BasicBlock &block : *source)
       for (Instruction &instruction : block) {
@@ -1253,6 +1273,7 @@ static bool lowerFP80(Module &module) {
           lowered->eraseFromParent();
         }
       }
+  debugLog("fp80 fix casts");
   for (auto [source, target] : functions) {
     for (BasicBlock &block : *target)
       for (auto instruction = block.begin(); instruction != block.end();) {
@@ -1286,6 +1307,7 @@ static bool lowerFP80(Module &module) {
             conversion->eraseFromParent();
           }
       }
+  debugLog("fp80 erase old");
   for (Function *source : replacedFunctions) source->dropAllReferences();
   for (auto [source, target] : globals) source->dropAllReferences();
   for (auto [source, target] : aliases) source->dropAllReferences();
@@ -1377,17 +1399,21 @@ static std::vector<uint8_t> compileIR(const std::string &ir,
                                       uint64_t memoryBase, const std::string &tmpDir,
                                       const std::string &builtinsPath) {
   initLLVMTargets();
+  debugLog("parse IR " + entryName);
   LLVMContext ctx;
   SMDiagnostic diag;
   auto mod = parseAssemblyString(ir, diag, ctx);
   if (!mod) throw std::runtime_error(diag.getMessage().str());
+  debugLog("lower fp80 " + entryName);
   lowerFP80(*mod);
+  debugLog("find entry " + entryName);
 
   Function *entry = mod->getFunction(entryName);
   if (!entry || entry->isDeclaration())
     throw std::runtime_error("no function named " + entryName);
   entry->setName("__lifted_entry");
   entry->setLinkage(GlobalValue::ExternalLinkage);
+  debugLog("retarget " + entryName);
 
   Triple triple("wasm32-unknown-unknown");
   std::string err;
@@ -1409,8 +1435,10 @@ static std::vector<uint8_t> compileIR(const std::string &ir,
           throw std::runtime_error("x87 80-bit floats are not supported on wasm");
       }
   }
+  debugLog("verify " + entryName);
   if (verifyModule(*mod, &errs()))
     throw std::runtime_error("invalid IR after retargeting");
+  debugLog("optimize " + entryName);
 
   LoopAnalysisManager lam;
   FunctionAnalysisManager fam;
@@ -1423,6 +1451,7 @@ static std::vector<uint8_t> compileIR(const std::string &ir,
   pb.registerLoopAnalyses(lam);
   pb.crossRegisterProxies(lam, fam, cgam, mam);
   pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1).run(*mod, mam);
+  debugLog("codegen " + entryName);
 
   SmallVector<char, 0> objectBytes;
   raw_svector_ostream objStream(objectBytes);
@@ -1430,6 +1459,7 @@ static std::vector<uint8_t> compileIR(const std::string &ir,
   if (tm->addPassesToEmitFile(pm, objStream, nullptr, CodeGenFileType::ObjectFile))
     throw std::runtime_error("cannot emit wasm objects");
   pm.run(*mod);
+  debugLog("link " + entryName);
 
   const std::string objPath = tmpDir + "/lifted.o";
   {
@@ -1484,6 +1514,7 @@ static std::vector<uint8_t> translateFunction(
     const std::vector<uint8_t> &codeBytes, uint64_t codeAddr, uint64_t pc,
     uint64_t memoryBase, const std::vector<FunctionRange> &ranges,
     const fs::path &assetsDir, const std::string &tmpDir) {
+  debugLog("translate start " + lowerHex(pc));
   if (pc < codeAddr || pc - codeAddr >= codeBytes.size())
     throw std::runtime_error("0x" + lowerHex(pc) + " is not code");
   const uint64_t at = pc - codeAddr;
@@ -1520,9 +1551,12 @@ static std::vector<uint8_t> translateFunction(
   if (end < start) end = start;
   std::vector<uint8_t> slice(codeBytes.begin() + static_cast<ptrdiff_t>(start),
                              codeBytes.begin() + static_cast<ptrdiff_t>(end));
+  debugLog("lift " + lowerHex(pc));
   std::string ir = liftToIR(assetsDir, codeAddr + start, pc, slice);
+  debugLog("lifted " + lowerHex(pc) + " ir=" + std::to_string(ir.size()));
   std::string entryName;
   ir = replaceDefineAndReferences(std::move(ir), pc, entryName);
+  debugLog("compile " + lowerHex(pc) + " entry=" + entryName);
   return compileIR(ir, entryName, memoryBase, tmpDir,
                    (assetsDir / "builtins.a").string());
 }
@@ -2191,6 +2225,8 @@ static int compileAll(std::vector<Plan> &plans, uint64_t jobs,
       setFailure(std::string("pipe failed: ") + std::strerror(errno));
       break;
     }
+    for (int fd : {toPipe[0], toPipe[1], fromPipe[0], fromPipe[1]})
+      ::fcntl(fd, F_SETFD, FD_CLOEXEC);
     const pid_t pid = ::fork();
     if (pid < 0) {
       setFailure(std::string("fork failed: ") + std::strerror(errno));
@@ -2311,7 +2347,23 @@ static int compileAll(std::vector<Plan> &plans, uint64_t jobs,
     WorkerProc &worker = workers[workerIndex];
     uint8_t status = 0;
     if (!readAll(worker.fromFd, &status, 1)) {
-      setFailure("precache worker exited unexpectedly");
+      std::string detail = "precache worker exited unexpectedly";
+      const Task &task = worker.task;
+      if (task.planIndex < states.size()) {
+        detail += " while compiling " + states[task.planIndex].plan->relativePath +
+                  " " + task.name + " at 0x" + lowerHex(task.address);
+      }
+      int childStatus = 0;
+      const pid_t reaped = ::waitpid(worker.pid, &childStatus, 0);
+      if (reaped == worker.pid) {
+        worker.pid = -1;
+        if (WIFSIGNALED(childStatus)) {
+          detail += " (signal " + std::to_string(WTERMSIG(childStatus)) + ")";
+        } else if (WIFEXITED(childStatus)) {
+          detail += " (exit " + std::to_string(WEXITSTATUS(childStatus)) + ")";
+        }
+      }
+      setFailure(detail);
       return;
     }
     uint32_t length = 0;

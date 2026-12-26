@@ -1,0 +1,45 @@
+{
+    "package": "remill",
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "target": "artifacts",
+            "output": "dist",
+            "args": { "JOBS": "${JOBS}" }
+        },
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "target": "wasm",
+            "output": null,
+            "tags": ["remill-wasm-build"],
+            "args": { "JOBS": "${JOBS}" }
+        },
+        {
+            "type": "copy",
+            "src": "dist/web/remill-lift-22.js",
+            "dest": "${ROOT}/src/wasm/remill-lift-22.js"
+        },
+        {
+            "type": "copy",
+            "src": "dist/web/remill-lift-22.wasm",
+            "dest": "${ROOT}/src/wasm/remill-lift-22.wasm"
+        },
+        {
+            "type": "copy",
+            "src": "dist/share/remill/22/semantics/amd64.bc",
+            "dest": "${ROOT}/public/remill/amd64.bc"
+        }
+    ],
+    "artifacts": [
+        { "file": "dist/bin/remill-lift-22.js" },
+        { "file": "dist/bin/remill-lift-22.wasm" },
+        { "file": "dist/web/remill-lift-22.js" },
+        { "file": "dist/web/remill-lift-22.wasm" },
+        { "file": "dist/share/remill/22/semantics/amd64.bc" },
+        { "file": "src/wasm/remill-lift-22.js" },
+        { "file": "src/wasm/remill-lift-22.wasm" },
+        { "file": "public/remill/amd64.bc" }
+    ]
+}

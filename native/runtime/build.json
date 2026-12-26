@@ -1,0 +1,20 @@
+{
+    "package": "runtime",
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "output": "out",
+            "args": { "EMSDK_VERSION": "4.0.9" }
+        },
+        {
+            "type": "copy",
+            "src": "out/runtime.o",
+            "dest": "${ROOT}/public/remill/runtime.o"
+        }
+    ],
+    "artifacts": [
+        { "file": "out/runtime.o" },
+        { "file": "public/remill/runtime.o" }
+    ]
+}

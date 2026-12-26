@@ -100,55 +100,62 @@ The build type-checks TypeScript before writing the production output to `dist/`
 
 ## Rebuild native and WebAssembly assets
 
-The Docker asset build generates the Remill and IRC JavaScript/WebAssembly
-bundles and copies those generated files into `src/wasm/`. The application
-code is organized under `src/compiler/` (lifting and compilation), `src/runtime/`
-(guest runtime, filesystem, ELF loader, and worker runner), and `src/cache/`
-(IndexedDB caches). `pnpm build:assets` also rebuilds the Lua executable and
-the `hello`/`ptr` test executables, copying their outputs into `public/`. The
-Docker build contexts are grouped under `native/` (`busybox/`, `lua/`, and
-`remill/`). This is a long, network-dependent build:
+The native packages live under `native/`: `lifter/` (package `remill`)
+compiles Remill to WebAssembly, `irc/` (package `irc`, depending on `remill`)
+builds the LLVM IR to wasm compiler, and `runtime/` (package `runtime`) compiles
+the guest runtime object. Each folder has its own `build.json`; the generated
+JavaScript/WebAssembly bundles are copied into `src/wasm/` and `public/remill/`.
+The application code is organized under `src/compiler/` (lifting and
+compilation), `src/runtime/` (guest runtime, filesystem, ELF loader, and worker
+runner), and `src/cache/` (IndexedDB caches). This is a long, network-dependent
+build:
 
 ```powershell
 $env:JOBS = "8"
 pnpm build:assets
 ```
 
-Set `JOBS` lower if Docker or LLVM is killed for lack of memory. Set
-`REMILL_DIR` if the Remill sources are outside this repository.
+Set `JOBS` lower if Docker or LLVM is killed for lack of memory.
 
-To rebuild BusyBox separately:
-
-```powershell
-docker build --output public native/busybox
-```
-
-After rebuilding assets, copy existing outputs without rebuilding them:
-
-```powershell
-pnpm build:assets-copy
-```
-
-Build or refresh only Remill with:
+To rebuild the Remill lifter separately (the `irc` package automatically builds
+it first when needed because it depends on the `remill` Docker image):
 
 ```powershell
 pnpm build-remill
 ```
 
+Build the individual packages through the native build system, for example:
+
+```powershell
+pnpm build:native remill irc runtime
+```
+
+After rebuilding assets, copy existing outputs into the app without rebuilding:
+
+```powershell
+pnpm build:assets-copy
+```
+
 ## Native package build automation
 
 Native packages described by a `build.json` anywhere in the project (for
-example `native/*/build.json` or `docker-disk/build.json`) can be built with
-the interactive CLI, which recursively scans the project root for packages.
-It shows a progress bar with the package and step currently running and
-writes a `build.lock` file next to each package's `build.json` after each
+example `native/irc/build.json` or `docker-disk/build.json`) can be
+built with the interactive CLI, which recursively scans the project root for
+packages. It shows a progress bar with the package and step currently running
+and writes a `build.lock` file next to each package's `build.json` after each
 successful build.
+
+A package can declare `"dependsOn": ["other-package"]`. Dependencies are built
+first in topological order, are included automatically when a dependent package
+is selected, and changing a dependency's inputs also rebuilds its dependents.
+For example, `irc` depends on `remill` because its Dockerfile starts from the
+`remill-wasm-build` image produced by the `remill` package.
 
 A package is skipped only when:
 
 - every declared artifact exists, and
 - `build.lock` matches the hashes of `build.json`, the `Dockerfile`, other
-  package files, and any `${ROOT}`-referenced scripts.
+  package files, any `${ROOT}`-referenced scripts, and dependency snapshots.
 
 If a file changes, the lock is missing, artifacts are missing, or build options
 such as `--precache` change, the package is rebuilt:

@@ -17,7 +17,7 @@
     "precompile": "node --experimental-strip-types scripts/precache.mjs",
     "precache:disk": "node --experimental-strip-types scripts/bake-precache.mjs",
     "precache:all": "node --experimental-strip-types scripts/bake-precache.mjs",
-    "build-remill": "docker build --target artifacts -o native/remill/dist native/remill",
+    "build-remill": "node scripts/build-native.mjs remill",
     "unpack:oci": "node scripts/unpack-oci.mjs docker-disk",
     "build:disk": "node scripts/build-disk.mjs"
   },

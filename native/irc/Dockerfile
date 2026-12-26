@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Needs the lifter's build stage tagged first:
-#   docker build --target wasm -t remill-wasm-build ..
+# Needs the remill package's wasm build stage tagged first:
+#   docker build --target wasm -t remill-wasm-build ../lifter
 FROM remill-wasm-build AS build
 ARG JOBS=4
 # Separate layer, so editing irc.cpp doesn't recompile LLVM.

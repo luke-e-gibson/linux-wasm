@@ -11,11 +11,15 @@
 //       --precache     Set the condition variable `precache` to true
 //   -D, --define k=v   Set a condition / interpolation variable (repeatable)
 //   -n, --dry-run      Print the plan without running any steps
-//       --list         List packages, artifacts and build status
+//       --list         List packages, dependencies, artifacts and build status
 //   -v, --verbose      Stream command output while building
 //       --no-progress  Disable the progress bar
 //       --root <dir>   Project root (defaults to the repository root)
 //   -h, --help         Show this help
+//
+// Packages may declare `"dependsOn": ["other-package"]`. Dependencies are
+// validated, built first (topological order), selected automatically when
+// building a dependent, and invalidate dependents when their inputs change.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -43,7 +47,9 @@ Builds native packages described by a build.json anywhere under the project
 root (for example native/<package>/build.json or docker-disk/build.json). A package is
 skipped only when every artifact is present and build.lock matches the package
 inputs (build.json, Dockerfile, and other package files). Rebuilds are forced
-when inputs change, artifacts are missing, or --force is passed.
+when inputs change, artifacts are missing, or --force is passed. A package can
+declare "dependsOn": ["package", ...]; dependencies are built first and their
+input changes invalidate the dependent package too.
 
 Options:
   -f, --force        Rebuild even when artifacts and build.lock are current
@@ -51,7 +57,7 @@ Options:
       --precache     Set the condition variable 'precache' to true
   -D, --define k=v   Set a condition / interpolation variable (repeatable)
   -n, --dry-run      Print the plan without running any steps
-      --list         List packages, artifacts and build status
+      --list         List packages, dependencies, artifacts and build status
   -v, --verbose      Stream command output while building
       --no-progress  Disable the progress bar
       --root <dir>   Project root (defaults to the repository root)
@@ -59,6 +65,7 @@ Options:
 
 Examples:
   node scripts/build-native.mjs lua
+  node scripts/build-native.mjs irc
   node scripts/build-native.mjs lua --precache
   node scripts/build-native.mjs clean lua
   node scripts/build-native.mjs clean
@@ -195,6 +202,28 @@ function loadPackage(root, dir) {
   if (!Array.isArray(config.build)) {
     throw new CliError(`${configPath}: "build" must be an array`);
   }
+  const dependsOnRaw = config.dependsOn ?? config.dependencies ?? [];
+  let dependsOn;
+  if (typeof dependsOnRaw === 'string') {
+    dependsOn = [dependsOnRaw.trim()];
+  } else if (Array.isArray(dependsOnRaw)) {
+    dependsOn = dependsOnRaw.map((dep) => (typeof dep === 'string' ? dep.trim() : dep));
+  } else {
+    dependsOn = dependsOnRaw;
+  }
+  if (!Array.isArray(dependsOn) || dependsOn.some((dep) => typeof dep !== 'string' || !dep)) {
+    throw new CliError(`${configPath}: "dependsOn" must be an array of package names`);
+  }
+  const seenDeps = new Set();
+  for (const dep of dependsOn) {
+    if (dep === name) {
+      throw new CliError(`${configPath}: package "${name}" cannot depend on itself`);
+    }
+    if (seenDeps.has(dep)) {
+      throw new CliError(`${configPath}: duplicate dependency "${dep}"`);
+    }
+    seenDeps.add(dep);
+  }
   const artifacts = Array.isArray(config.artifacts) ? config.artifacts : [];
   const steps = config.build.map((step, index) => {
     if (!step || typeof step !== 'object' || Array.isArray(step)) {
@@ -208,6 +237,16 @@ function loadPackage(root, dir) {
     }
     if (step.type === 'cmd' && typeof step.cmd !== 'string') {
       throw new CliError(`${configPath}: build[${index}] cmd requires "cmd"`);
+    }
+    if (step.type === 'Dockerfile') {
+      const tags = step.tags ?? step.tag;
+      if (tags !== undefined && typeof tags !== 'string' &&
+          !(Array.isArray(tags) && tags.every((tag) => typeof tag === 'string'))) {
+        throw new CliError(`${configPath}: build[${index}] tags must be a string or array`);
+      }
+      if (step.output !== undefined && step.output !== null && typeof step.output !== 'string') {
+        throw new CliError(`${configPath}: build[${index}] output must be a string or null`);
+      }
     }
     if (step.type !== 'Dockerfile' && step.type !== 'copy' && step.type !== 'cmd') {
       throw new CliError(`${configPath}: build[${index}] has unsupported type "${step.type}"`);
@@ -223,7 +262,7 @@ function loadPackage(root, dir) {
     return file;
   });
 
-  return { name, dir, configPath, steps, artifactFiles };
+  return { name, dir, configPath, steps, artifactFiles, dependsOn };
 }
 
 // Directories never scanned for packages: version-control internals and
@@ -255,6 +294,94 @@ function discoverPackages(root) {
     }
   }
   return packages;
+}
+
+function orderPackages(packages) {
+  const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+  const dependents = new Map(packages.map((pkg) => [pkg.name, []]));
+  const indegree = new Map();
+  for (const pkg of packages) {
+    indegree.set(pkg.name, pkg.dependsOn.length);
+    for (const dep of pkg.dependsOn) {
+      if (!byName.has(dep)) {
+        throw new CliError(
+          `${pkg.configPath}: unknown dependency "${dep}" (available: ${[...byName.keys()].sort().join(', ')})`,
+        );
+      }
+      dependents.get(dep).push(pkg.name);
+    }
+  }
+  const ready = [...indegree.entries()]
+    .filter(([, count]) => count === 0)
+    .map(([name]) => name)
+    .sort();
+  const ordered = [];
+  while (ready.length > 0) {
+    const name = ready.shift();
+    ordered.push(byName.get(name));
+    for (const dependent of dependents.get(name).sort()) {
+      const next = indegree.get(dependent) - 1;
+      indegree.set(dependent, next);
+      if (next === 0) {
+        ready.push(dependent);
+        ready.sort();
+      }
+    }
+  }
+  if (ordered.length !== packages.length) {
+    const remaining = new Set(packages
+      .filter((pkg) => !ordered.includes(pkg))
+      .map((pkg) => pkg.name));
+    const state = new Map();
+    const stack = [];
+    const findCycle = (name) => {
+      if (state.get(name) === 1) {
+        return [...stack.slice(stack.indexOf(name)), name];
+      }
+      if (state.get(name) === 2) return null;
+      state.set(name, 1);
+      stack.push(name);
+      for (const dep of byName.get(name).dependsOn) {
+        if (!remaining.has(dep)) continue;
+        const cycle = findCycle(dep);
+        if (cycle) return cycle;
+      }
+      stack.pop();
+      state.set(name, 2);
+      return null;
+    };
+    let cycle = null;
+    for (const name of [...remaining].sort()) {
+      cycle = findCycle(name);
+      if (cycle) break;
+    }
+    const detail = cycle ? cycle.join(' -> ') : [...remaining].sort().join(', ');
+    throw new CliError(`dependency cycle detected: ${detail}`);
+  }
+  return ordered;
+}
+
+function selectPackages(ordered, requested, includeDependencies) {
+  const byName = new Map(ordered.map((pkg) => [pkg.name, pkg]));
+  if (requested.length === 0 || requested.includes('all')) return ordered;
+  const selected = new Set();
+  const addWithDependencies = (name) => {
+    if (selected.has(name)) return;
+    const pkg = byName.get(name);
+    for (const dep of pkg.dependsOn) addWithDependencies(dep);
+    selected.add(name);
+  };
+  for (const name of requested) {
+    if (name === 'all') return ordered;
+    if (!byName.has(name)) {
+      throw new CliError(
+        `unknown package "${name}" (available: ${[...byName.keys()].sort().join(', ')})`,
+      );
+    }
+    if (includeDependencies) addWithDependencies(name);
+    else selected.add(name);
+  }
+  return ordered.filter((pkg) => selected.has(pkg.name));
 }
 
 // ---------------------------------------------------------------------------
@@ -506,8 +633,10 @@ function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
   }
   for (const step of steps) {
     if (step.type === 'Dockerfile') {
-      const output = interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`);
-      excludedPaths.add(resolve(pkg.dir, output));
+      if (step.output !== null && step.output !== false) {
+        const output = interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`);
+        excludedPaths.add(resolve(pkg.dir, output));
+      }
     } else if (step.type === 'copy') {
       const destExpanded = interpolate(step.dest, vars, `${pkg.name} copy dest`);
       excludedPaths.add(isAbsolute(destExpanded)
@@ -567,12 +696,18 @@ function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
   return { files: sortedFiles, options };
 }
 
-function snapshotInputs(root, pkg, vars, steps, artifacts, opts) {
+function snapshotInputs(root, pkg, vars, steps, artifacts, opts, dependencies = {}) {
   const { files, options } = collectInputFiles(root, pkg, vars, steps, artifacts, opts);
+  const sortedDependencies = {};
+  for (const name of Object.keys(dependencies).sort()) {
+    sortedDependencies[name] = dependencies[name];
+  }
+  const payload = { files, options };
+  if (Object.keys(sortedDependencies).length > 0) payload.dependencies = sortedDependencies;
   const hash = createHash('sha256');
   hash.update('build-native-v1\n');
-  hash.update(JSON.stringify({ files, options }));
-  return { hash: hash.digest('hex'), files, options };
+  hash.update(JSON.stringify(payload));
+  return { hash: hash.digest('hex'), files, options, dependencies: sortedDependencies };
 }
 
 function readBuildLock(lockPath) {
@@ -597,6 +732,9 @@ function writeBuildLock(plan) {
     options: plan.snapshot.options,
     files: plan.snapshot.files,
   };
+  if (Object.keys(plan.snapshot.dependencies).length > 0) {
+    payload.dependencies = plan.snapshot.dependencies;
+  }
   writeFileSync(lockPath, `${JSON.stringify(payload, null, 2)}\n`);
   return lockPath;
 }
@@ -609,6 +747,12 @@ function diffLockFiles(lockFiles, currentFiles) {
     if (lockFiles[key] !== currentFiles[key]) changed.push(key);
   }
   return changed;
+}
+
+function diffDependencies(lockDeps, currentDeps) {
+  const previous = lockDeps && typeof lockDeps === 'object' ? lockDeps : {};
+  const keys = new Set([...Object.keys(previous), ...Object.keys(currentDeps)]);
+  return [...keys].sort().filter((key) => previous[key] !== currentDeps[key]);
 }
 
 function stepName(step) {
@@ -645,14 +789,24 @@ function stepLabel(step, pkg, vars, root) {
 function describeStep(step, pkg, vars, root) {
   if (step.type === 'Dockerfile') {
     const context = interpolate(step.context ?? '.', vars, `${pkg.name} Dockerfile context`);
-    const output = interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`);
     const args = step.args && typeof step.args === 'object' ? step.args : {};
     const buildArgs = Object.entries(args)
       .map(([key, value]) => `--build-arg ${key}=${interpolate(String(value), vars, `${pkg.name} Dockerfile arg ${key}`)}`)
       .join(' ');
     const parts = ['docker build'];
+    if (typeof step.target === 'string') {
+      parts.push(`--target ${interpolate(step.target, vars, `${pkg.name} Dockerfile target`)}`);
+    }
+    const tags = step.tags ?? step.tag;
+    const tagList = typeof tags === 'string' ? [tags] : Array.isArray(tags) ? tags : [];
+    for (const tag of tagList) {
+      parts.push(`-t ${interpolate(tag, vars, `${pkg.name} Dockerfile tag`)}`);
+    }
     if (buildArgs) parts.push(buildArgs);
-    parts.push(`--output ${displayPath(root, resolve(pkg.dir, output))}`);
+    if (step.output !== null && step.output !== false) {
+      const output = interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`);
+      parts.push(`--output ${displayPath(root, resolve(pkg.dir, output))}`);
+    }
     parts.push(displayPath(root, resolve(pkg.dir, context)));
     return parts.join(' ');
   }
@@ -664,9 +818,10 @@ function describeStep(step, pkg, vars, root) {
   return `cmd: ${interpolate(step.cmd, vars, `${pkg.name} cmd`)}`;
 }
 
-function planPackage(root, pkg, opts) {
+function planPackage(root, pkg, opts, dependencyPlans = []) {
   const vars = {
     precache: false,
+    JOBS: process.env.JOBS?.trim() || '4',
     ...opts.defines,
     ROOT: root,
     PACKAGE: pkg.name,
@@ -689,13 +844,16 @@ function planPackage(root, pkg, opts) {
   }
   const artifacts = pkg.artifactFiles.map((spec) => resolveArtifact(root, pkg, spec, vars));
   const missing = artifacts.filter((artifact) => !artifact.present);
-  const snapshot = snapshotInputs(root, pkg, vars, steps, artifacts, opts);
+  const dependencySnapshots = {};
+  for (const dependencyPlan of dependencyPlans) {
+    dependencySnapshots[dependencyPlan.pkg.name] = dependencyPlan.snapshot.hash;
+  }
+  const snapshot = snapshotInputs(root, pkg, vars, steps, artifacts, opts, dependencySnapshots);
   const lockPath = join(pkg.dir, 'build.lock');
   const lockInfo = readBuildLock(lockPath);
   const lockMatches = lockInfo.valid && lockInfo.lock.hash === snapshot.hash;
   const artifactsPresent = artifacts.length > 0 && missing.length === 0;
   const upToDate = artifactsPresent && lockMatches;
-  const skip = upToDate && !opts.force;
 
   let buildReason = '';
   if (artifacts.length === 0) {
@@ -708,17 +866,27 @@ function planPackage(root, pkg, opts) {
     buildReason = 'invalid build.lock';
   } else if (!lockMatches) {
     const changedFiles = diffLockFiles(lockInfo.lock.files, snapshot.files);
+    const changedDependencies = diffDependencies(lockInfo.lock.dependencies, snapshot.dependencies);
     if (changedFiles.length > 0) {
       const shown = changedFiles.slice(0, 4).join(', ');
       const more = changedFiles.length > 4 ? ` and ${changedFiles.length - 4} more` : '';
       buildReason = `inputs changed: ${shown}${more}`;
     } else if (JSON.stringify(lockInfo.lock.options) !== JSON.stringify(snapshot.options)) {
       buildReason = 'build options changed';
+    } else if (changedDependencies.length > 0) {
+      buildReason = `dependency inputs changed: ${changedDependencies.join(', ')}`;
     } else {
       buildReason = 'build.lock is out of date';
     }
   }
+  const rebuildingDependencies = dependencyPlans
+    .filter((dependencyPlan) => !dependencyPlan.skip)
+    .map((dependencyPlan) => dependencyPlan.pkg.name);
+  if (upToDate && !opts.force && rebuildingDependencies.length > 0) {
+    buildReason = `dependencies need rebuilding: ${rebuildingDependencies.join(', ')}`;
+  }
   if (upToDate && opts.force) buildReason = '--force';
+  const skip = upToDate && !opts.force && rebuildingDependencies.length === 0;
 
   return {
     pkg,
@@ -1050,12 +1218,16 @@ function runProcess(command, args, options) {
 async function executeDocker(plan, step, root, opts, progress) {
   const { pkg, vars } = plan;
   const context = resolve(pkg.dir, interpolate(step.context ?? '.', vars, `${pkg.name} Dockerfile context`));
-  const output = resolve(pkg.dir, interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`));
   const args = ['build'];
   const dockerfile = resolve(pkg.dir, interpolate(step.dockerfile ?? 'Dockerfile', vars, `${pkg.name} Dockerfile`));
   if (step.dockerfile || existsSync(dockerfile)) args.push('-f', dockerfile);
   if (typeof step.target === 'string') {
     args.push('--target', interpolate(step.target, vars, `${pkg.name} Dockerfile target`));
+  }
+  const tags = step.tags ?? step.tag;
+  const tagList = typeof tags === 'string' ? [tags] : Array.isArray(tags) ? tags : [];
+  for (const tag of tagList) {
+    args.push('-t', interpolate(tag, vars, `${pkg.name} Dockerfile tag`));
   }
   if (step.args && typeof step.args === 'object') {
     for (const [key, value] of Object.entries(step.args)) {
@@ -1063,7 +1235,11 @@ async function executeDocker(plan, step, root, opts, progress) {
       args.push('--build-arg', `${key}=${resolved}`);
     }
   }
-  args.push('--output', output, context);
+  if (step.output !== null && step.output !== false) {
+    const output = resolve(pkg.dir, interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`));
+    args.push('--output', output);
+  }
+  args.push(context);
   await runProcess('docker', args, {
     cwd: pkg.dir,
     env: { ...process.env, ROOT: root, PACKAGE: pkg.name },
@@ -1124,8 +1300,11 @@ function printList(plans, root) {
       ? ` missing: ${plan.missing.map((artifact) => artifact.display).join(', ')}`
       : '';
     const active = plan.activeSteps.map((step) => step.name).join(', ') || 'no steps';
+    const deps = plan.pkg.dependsOn.length
+      ? `  deps: ${plan.pkg.dependsOn.join(', ')}`
+      : '';
     console.log(
-      `  ${plan.pkg.name.padEnd(width)}  ${status.padEnd(11)}  artifacts ${artifactCount}${missing}  lock: ${plan.lockState}${plan.skip ? '' : `  reason: ${plan.reason}`}  steps: ${active}`,
+      `  ${plan.pkg.name.padEnd(width)}  ${status.padEnd(11)}  artifacts ${artifactCount}${missing}  lock: ${plan.lockState}${plan.skip ? '' : `  reason: ${plan.reason}`}${deps}  steps: ${active}`,
     );
   }
 }
@@ -1167,11 +1346,14 @@ function printDryRun(plans, root) {
   console.log(`Dry run (root: ${root}):`);
   for (const plan of plans) {
     const name = plan.pkg.name;
+    const deps = plan.pkg.dependsOn.length
+      ? ` [depends on ${plan.pkg.dependsOn.join(', ')}]`
+      : '';
     if (plan.skip) {
-      console.log(`\n${name}: up to date (artifacts ${plan.artifacts.length}/${plan.artifacts.length} present, build.lock current) - skipping`);
+      console.log(`\n${name}${deps}: up to date (artifacts ${plan.artifacts.length}/${plan.artifacts.length} present, build.lock current) - skipping`);
       continue;
     }
-    console.log(`\n${name}: build required (${plan.reason})`);
+    console.log(`\n${name}${deps}: build required (${plan.reason})`);
     for (const step of plan.steps) {
       if (step.conditionPassed) {
         console.log(`  - ${step.description}`);
@@ -1195,29 +1377,28 @@ async function main() {
   if (packages.length === 0) {
     throw new CliError(`no build.json packages found anywhere under ${opts.root}`);
   }
+  const ordered = orderPackages(packages);
+  const includeDependencies = !opts.clean;
+  const selected = selectPackages(ordered, opts.packages, includeDependencies);
 
-  let selected;
-  if (opts.packages.length === 0 || opts.packages.includes('all')) {
-    selected = packages;
-  } else {
-    const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
-    selected = [];
-    for (const requested of opts.packages) {
-      if (requested === 'all') {
-        selected = packages;
-        break;
-      }
-      const pkg = byName.get(requested);
-      if (!pkg) {
-        throw new CliError(
-          `unknown package "${requested}" (available: ${packages.map((p) => p.name).join(', ')})`,
-        );
-      }
-      if (!selected.includes(pkg)) selected.push(pkg);
-    }
+  const plans = [];
+  const planByName = new Map();
+  for (const pkg of selected) {
+    const dependencyPlans = opts.clean
+      ? []
+      : pkg.dependsOn.map((dep) => {
+          const plan = planByName.get(dep);
+          if (!plan) {
+            throw new CliError(
+              `internal dependency ordering error: "${pkg.name}" needs "${dep}"`,
+            );
+          }
+          return plan;
+        });
+    const plan = planPackage(opts.root, pkg, opts, dependencyPlans);
+    plans.push(plan);
+    planByName.set(pkg.name, plan);
   }
-
-  const plans = selected.map((pkg) => planPackage(opts.root, pkg, opts));
   if (opts.clean) {
     cleanPackages(plans, opts);
     return;

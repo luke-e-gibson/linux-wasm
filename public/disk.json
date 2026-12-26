@@ -31,7 +31,7 @@
             "contents": { "type": "fetch", "url": "/qjs.elf" },
             "precached": {
                 "url": "/qjs.elf.precache",
-                "hash": "c9d430d332a11489ce236e551bf80023e6cb0f49639bcbe3b346ef17bbe5992b"
+                "hash": "536e4ade7b249ee4978fbf7e1566899dc51d2f5cf0e85de594bd7f0fc06a3403"
             }
         },
         "usr/bin/fastfetch": {

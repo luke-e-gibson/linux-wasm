@@ -1742,38 +1742,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         f = new WebAssembly.Instance(module, { env }).exports.__lifted_entry;
         funcs.set(target, f);
       }
-      const trace = (globalThis as any).__GUEST_TRACE;
-      if (trace) { trace.push(target); if (trace.length > 300) trace.shift(); }
-      const dbg = (globalThis as any).__GUEST_DEBUG;
-      if (dbg && target === 0x542792n) {
-        const rsp = get('rsp');
-        const fs = get('fs');
-        dbg.beforeFail = {
-          rsp, fs, rdx: get('rdx'), rax: get('rax'),
-          canary: load(rsp + 40n, 8), fsCanary: load(fs + 40n, 8),
-          flags: Array.from(new Uint8Array(memory.buffer, STATE + 2064, 16)),
-        };
-      }
-      try {
-        f(STATE, target, 0);
-      } catch (e) {
-        if (dbg && !('target' in dbg)) {
-          const rsp = get('rsp');
-          const fs = get('fs');
-          Object.assign(dbg, {
-            target, rsp, fs, rdx: get('rdx'), rax: get('rax'), rbp: load(2328n, 8),
-            canary: load(rsp + 40n, 8), fsCanary: load(fs + 40n, 8),
-            flags: Array.from(new Uint8Array(memory.buffer, STATE + 2064, 16)),
-            stack: Array.from({ length: 16 }, (_, i) => load(rsp - 0x40n + BigInt(i * 8), 8).toString(16)),
-          });
-        }
-        throw e;
-      }
-      if (pendingJump === null) {
-        if (trace) trace.push('RET');
-        return;
-      }
-      if (trace) trace.push('JUMP ' + pendingJump.toString(16));
+      f(STATE, target, 0);
+      if (pendingJump === null) return;
       target = pendingJump;
     }
   }

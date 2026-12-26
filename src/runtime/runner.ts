@@ -27,7 +27,16 @@ export async function liftFunction(code, pc, ranges) {
 
 export async function translate(code, pc, base, ranges) {
   const ir = await liftFunction(code, pc, ranges);
-  return compile(ir, `sub_${pc.toString(16)}`, base);
+  const name = `sub_${pc.toString(16)}`;
+  const define = new RegExp(`define ptr @${name}\\(`);
+  if (!define.test(ir)) return compile(ir, name, base);
+  // Keep guest calls (including self-recursion) behind dispatch. A direct
+  // wasm call would return to the caller when the callee takes an indirect
+  // jump, leaving the guest stack frame and call continuation out of sync.
+  const body = `__lifted_body_${pc.toString(16)}`;
+  const rewritten = ir.replace(define, `define ptr @${body}(`) +
+    `\ndeclare ptr @${name}(ptr noalias, i64, ptr noalias)\n`;
+  return compile(rewritten, body, base);
 }
 
 function functionRange(ranges, pc) {
@@ -146,7 +155,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
             console.info(message);
           }
         },
-        (warning) => out(`Warning: ${warning}\n`));
+        (warning) => console.warn(`Precompiled functions warning: ${warning}`));
     } catch (error) {
       status.end(activity, 'Precompiled functions unavailable');
       throw error;
@@ -180,7 +189,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
     if (!cacheReady) {
       cacheReady = openFunctionCache()
         .catch((error) => {
-          out(`Function cache unavailable: ${error.message}\n`);
+          console.warn(`Function cache unavailable: ${error.message}\n`);
           return null;
         });
     }
@@ -249,7 +258,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
       updateStats();
       if (pid === 1) rootWorker = worker;
       worker.onerror = (event) => {
-        out(`Process ${pid} worker error: ${event.message}\n`);
+        console.error(`Process ${pid} worker error: ${event.message}\n`);
         markProcessExited(context, 127);
         if (worker === rootWorker) {
           status.finish(`Worker error: ${event.message}`);
@@ -319,7 +328,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
             Atomics.store(responseControl, 2, 0);
             let metadata = new TextEncoder().encode(JSON.stringify(precompiledBases));
             if (metadata.length > PRECOMPILED_BASES_CAPACITY) {
-              out(`Warning: too many precompiled functions for ${data.path}; using on-demand compilation.\n`);
+              console.warn(`Warning: too many precompiled functions for ${data.path}; using on-demand compilation.\n`);
               precompiledBases = [];
               metadata = new TextEncoder().encode('[]');
               images.get(data.path).precached = null;
@@ -330,7 +339,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
             Atomics.store(responseControl, 0, 1);
             status.end(activity, `Loaded ${data.path}`);
           } catch (error) {
-            out(`Unable to load ${data.path}: ${error.message}\n`);
+            console.error(`Unable to load ${data.path}: ${error.message}\n`);
             Atomics.store(responseControl, 1, 0);
             Atomics.store(responseControl, 2, errno);
             Atomics.store(responseControl, 0, 2);
@@ -355,7 +364,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
               });
               Atomics.store(reply, 1, childPid);
             } catch (error) {
-              out(`Could not start child process: ${error.message}\n`);
+              console.error(`Could not start child process: ${error.message}\n`);
               Atomics.store(reply, 1, -11);
             }
           }
@@ -377,7 +386,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
           if (worker === rootWorker) {
             status.finish('Guest error');
             finishRoot(reject, new Error(data.message));
-          } else out(`Child process ${pid} failed: ${data.message}\n`);
+          } else console.error(`Child process ${pid} failed: ${data.message}\n`);
           return;
         }
         try {
@@ -411,7 +420,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
                   wasm = await functionCache.get(key);
                 } catch (error) {
                   cacheDisabled = true;
-                  out(`Function cache read failed: ${error.message}\n`);
+                  console.error(`Function cache read failed: ${error.message}\n`);
                 }
               }
             }
@@ -432,7 +441,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
                   await functionCache.put(key, wasm);
                 } catch (error) {
                   cacheDisabled = true;
-                  out(`Function cache write failed: ${error.message}\n`);
+                  console.error(`Function cache write failed: ${error.message}\n`);
                 }
               }
             }

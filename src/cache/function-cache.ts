@@ -1,7 +1,7 @@
 const DATABASE = 'linux-wasm';
 const STORE = 'compiled-functions';
 const VERSION = 1;
-export const TOOLCHAIN_VERSION = 'remill-22.1.8-66c488c9911f-irc-v1';
+export const TOOLCHAIN_VERSION = 'remill-22.1.8-66c488c9911f-irc-v2';
 const CACHE_FORMAT = 'wasm-v3';
 
 type CachedFunction = { key: string; bytes: ArrayBuffer; createdAt: number };

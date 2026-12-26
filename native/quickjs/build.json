@@ -8,18 +8,18 @@
         },
         {
             "type": "copy",
-            "src": "out/quickjs",
-            "dest": "${ROOT}/public/quickjs"
+            "src": "out/qjs",
+            "dest": "${ROOT}/public/qjs.elf"
         },
         {
             "condition": [ "precache === true" ],
             "type": "cmd",
-            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/quickjs"
+            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/qjs.elf"
         }
     ],
     "artifacts": [
-        { "file": "out/quickjs" },
-        { "file": "public/quickjs" },
-        { "file": "public/quickjs.precache" }
+        { "file": "out/qjs" },
+        { "file": "public/qjs.elf" },
+        { "file": "public/qjs.precache" }
     ]
 }

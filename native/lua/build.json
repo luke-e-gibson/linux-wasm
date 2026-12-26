@@ -9,17 +9,17 @@
         {
             "type": "copy",
             "src": "out/lua",
-            "dest": "${ROOT}/public/lua"
+            "dest": "${ROOT}/public/lua.elf"
         },
         {
             "condition": [ "precache === true" ],
             "type": "cmd",
-            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/lua"
+            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/lua.elf"
         }
     ],
     "artifacts": [
         { "file": "out/lua" },
-        { "file": "public/lua" },
+        { "file": "public/lua.elf" },
         { "file": "public/lua.precache" }
     ]
 }

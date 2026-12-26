@@ -135,6 +135,41 @@ Build or refresh only Remill with:
 pnpm build-remill
 ```
 
+## Native package build automation
+
+Native packages under `native/*/build.json` can be built with the interactive
+CLI. It shows a progress bar with the package and step currently running and
+writes a `native/<package>/build.lock` file after each successful build.
+
+A package is skipped only when:
+
+- every declared artifact exists, and
+- `build.lock` matches the hashes of `build.json`, the `Dockerfile`, other
+  package files, and any `${ROOT}`-referenced scripts.
+
+If a file changes, the lock is missing, artifacts are missing, or build options
+such as `--precache` change, the package is rebuilt:
+
+```powershell
+pnpm build:native lua
+pnpm build:native lua --precache
+pnpm build:native --list
+pnpm build:native all --force
+```
+
+Remove artifacts and `build.lock` files with the clean command:
+
+```powershell
+pnpm clean:native lua
+pnpm clean:native
+pnpm clean:native --dry-run
+```
+
+`--force` rebuilds even when artifacts and the lock are current, `--dry-run`
+prints the plan, and `--define key=value` sets variables for step conditions.
+`--verbose` streams Docker and command output. The tool also supports
+`--root <dir>` to build a different checkout.
+
 ## Precompile ELF functions
 
 Precompile a static executable to reduce browser-side compilation time:

@@ -8,18 +8,24 @@
         },
         {
             "type": "copy",
-            "src": "out/busybox",
-            "dest": "${ROOT}/public/busybox"
+            "src": "out/busybox.elf",
+            "dest": "${ROOT}/public/busybox.elf"
+        },
+        {
+            "type": "copy",
+            "src": "out/busybox-applets",
+            "dest": "${ROOT}/public/busybox-applets"
         },
         {
             "condition": [ "precache === true" ],
             "type": "cmd",
-            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/busybox"
+            "cmd": "node ${ROOT}/scripts/precache.js ${ROOT}/public/busybox.elf"
         }
     ],
     "artifacts": [
         { "file": "out/busybox" },
-        { "file": "public/busybox" },
+        { "file": "public/busybox.elf" },
+        { "file": "public/busybox-applets" },
         { "file": "public/busybox.precache" }
     ]
 }

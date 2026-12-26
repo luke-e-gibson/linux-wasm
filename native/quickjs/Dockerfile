@@ -1,13 +1,15 @@
 # syntax=docker/dockerfile:1
 FROM alpine:3.22 AS build
-RUN apk add --no-cache build-base binutils wget
+RUN apk add --no-cache build-base git
 WORKDIR /src
-RUN wget -O lua.tar.gz "https://www.lua.org/ftp/lua-5.4.8.tar.gz" \
- && tar xzf lua.tar.gz
-WORKDIR /src/lua-5.4.8
-RUN make linux MYCFLAGS="-fno-pie -fno-builtin-fmod" MYLDFLAGS="-static -no-pie" \
- && readelf -h src/lua | grep -q 'Type:.*EXEC' \
- && ! readelf -l src/lua | grep -q 'INTERP'
+RUN git clone --depth 1 https://github.com/bellard/quickjs.git
+WORKDIR /src/quickjs
+RUN CFLAGS="-fno-pie -fno-builtin-fmod" LDFLAGS="-static -no-pie" \
+    make -j"$(nproc)" qjs qjsc \
+ && readelf -h qjs | grep -q 'Type:.*EXEC' \
+ && ! readelf -l qjs | grep -q 'INTERP' \
+ && ./qjs -e 'console.log("QuickJS OK")'
 
 FROM scratch
-COPY --from=build /src/lua-5.4.8/src/lua /lua
+COPY --from=build /src/quickjs/qjs /qjs
+ENTRYPOINT ["/qjs"]

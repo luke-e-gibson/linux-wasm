@@ -10,6 +10,9 @@
     "test": "node --experimental-strip-types --test tests/filesystem.test.ts tests/function-cache.test.ts tests/linux.test.ts tests/precompile-functions.test.ts tests/precompiled-cache.test.ts tests/status.test.ts",
     "build:assets": "node scripts/build.js",
     "build:assets-copy": "node scripts/build.js --copy-only",
+    "build:native": "node scripts/build-native.mjs",
+    "build:lua": "node scripts/build-native.mjs lua",
+    "clean:native": "node scripts/build-native.mjs clean",
     "precompile": "node --experimental-strip-types scripts/precompile.mjs",
     "build-remill": "docker build --target artifacts -o native/remill/dist native/remill"
   },

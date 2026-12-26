@@ -25,25 +25,10 @@
                 "hash": "fd36d6970ba383036d88e4470d78d45525e187b7d9d9ab96fad3580d0d7d3843"
             }
         },
-        "usr/bin/musl": {
+        "usr/bin/qjs": {
             "type": "file",
             "mode": 493,
-            "contents": { "type": "fetch", "url": "/musl.elf" }
-        },
-        "usr/bin/ptr": {
-            "type": "file",
-            "mode": 493,
-            "contents": { "type": "fetch", "url": "/ptr.elf" }
-        },
-        "usr/share/lua-tests/floating-point.lua": {
-            "type": "file",
-            "mode": 420,
-            "contents": { "type": "fetch", "url": "/floating-point.lua" }
-        },
-        "examples/performance.lua": {
-            "type": "file",
-            "mode": 420,
-            "contents": { "type": "fetch", "url": "/performance.lua" }
+            "contents": { "type": "fetch", "url": "/qjs.elf" }
         }
     }
 }

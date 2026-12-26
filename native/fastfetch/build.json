@@ -1,0 +1,25 @@
+{
+    "package": "fastfetch",
+    "build": [
+        {
+            "type": "Dockerfile",
+            "context": ".",
+            "args": {}
+        },
+        {
+            "type": "copy",
+            "src": "out/fastfetch",
+            "dest": "${ROOT}/public/fastfetch.elf"
+        },
+        {
+            "condition": [ "precache === true" ],
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/precache.mjs ${ROOT}/public/fastfetch.elf"
+        }
+    ],
+    "artifacts": [
+        { "file": "out/fastfetch" },
+        { "file": "public/fastfetch.elf" },
+        { "file": "public/fastfetch.precache" }
+    ]
+}

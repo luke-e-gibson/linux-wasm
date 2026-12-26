@@ -33,6 +33,15 @@
                 "url": "/qjs.elf.precache",
                 "hash": "c9d430d332a11489ce236e551bf80023e6cb0f49639bcbe3b346ef17bbe5992b"
             }
+        },
+        "usr/bin/fastfetch": {
+            "type": "file",
+            "mode": 493,
+            "contents": { "type": "fetch", "url": "/fastfetch.elf" },
+            "precached": {
+                "url": "/fastfetch.elf.precache",
+                "hash": "e671dbdf8fc3f256cba47bb7778e668ce89578dd1ea04b0890ce82b354a6d48c"
+            }
         }
     }
 }

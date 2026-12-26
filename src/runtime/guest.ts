@@ -1725,20 +1725,57 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     return BigInt(pid);
   }
 
+  let pendingJump = null;
+
   function dispatch(pc) {
-    pc = BigInt.asUintN(64, pc);
-    let f = funcs.get(pc);
-    if (!f) {
-      const base = precompiledBases.get(pc) ?? allocateBase();
-      ensureMemory(base + SLOT);
-      const module = new WebAssembly.Module(translate(pc, base, current.imageId));
-      const env = { memory };
-      for (const imp of WebAssembly.Module.imports(module))
-        if (imp.kind === 'function') env[imp.name] = resolve(imp.name);
-      f = new WebAssembly.Instance(module, { env }).exports.__lifted_entry;
-      funcs.set(pc, f);
+    let target = BigInt.asUintN(64, pc);
+    while (true) {
+      pendingJump = null;
+      let f = funcs.get(target);
+      if (!f) {
+        const base = precompiledBases.get(target) ?? allocateBase();
+        ensureMemory(base + SLOT);
+        const module = new WebAssembly.Module(translate(target, base, current.imageId));
+        const env = { memory };
+        for (const imp of WebAssembly.Module.imports(module))
+          if (imp.kind === 'function') env[imp.name] = resolve(imp.name);
+        f = new WebAssembly.Instance(module, { env }).exports.__lifted_entry;
+        funcs.set(target, f);
+      }
+      const trace = (globalThis as any).__GUEST_TRACE;
+      if (trace) { trace.push(target); if (trace.length > 300) trace.shift(); }
+      const dbg = (globalThis as any).__GUEST_DEBUG;
+      if (dbg && target === 0x542792n) {
+        const rsp = get('rsp');
+        const fs = get('fs');
+        dbg.beforeFail = {
+          rsp, fs, rdx: get('rdx'), rax: get('rax'),
+          canary: load(rsp + 40n, 8), fsCanary: load(fs + 40n, 8),
+          flags: Array.from(new Uint8Array(memory.buffer, STATE + 2064, 16)),
+        };
+      }
+      try {
+        f(STATE, target, 0);
+      } catch (e) {
+        if (dbg && !('target' in dbg)) {
+          const rsp = get('rsp');
+          const fs = get('fs');
+          Object.assign(dbg, {
+            target, rsp, fs, rdx: get('rdx'), rax: get('rax'), rbp: load(2328n, 8),
+            canary: load(rsp + 40n, 8), fsCanary: load(fs + 40n, 8),
+            flags: Array.from(new Uint8Array(memory.buffer, STATE + 2064, 16)),
+            stack: Array.from({ length: 16 }, (_, i) => load(rsp - 0x40n + BigInt(i * 8), 8).toString(16)),
+          });
+        }
+        throw e;
+      }
+      if (pendingJump === null) {
+        if (trace) trace.push('RET');
+        return;
+      }
+      if (trace) trace.push('JUMP ' + pendingJump.toString(16));
+      target = pendingJump;
     }
-    f(STATE, pc, 0);
   }
 
   function resolve(name) {
@@ -1779,8 +1816,12 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         return mem;
       };
     }
-    if (name === '__remill_function_call' || name === '__remill_jump' ||
-        name === '__remill_missing_block')
+    if (name === '__remill_jump' || name === '__remill_missing_block')
+      return (_, pc, mem) => {
+        pendingJump = BigInt.asUintN(64, pc);
+        return mem;
+      };
+    if (name === '__remill_function_call')
       return (_, pc, mem) => (dispatch(pc), mem);
     if (name === '__remill_function_return') return (_, pc, mem) => mem;
     if ((m = name.match(/^__remill_compare_exchange_memory_(8|16|32|64)$/))) {

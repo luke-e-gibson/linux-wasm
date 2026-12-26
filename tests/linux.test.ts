@@ -12,8 +12,8 @@ function makeElf({ type = 2, interp = null, entry = 0x1000n, size = 0x400 } = {}
   const headerSize = 64;
   const phentsize = 56;
   const interpOffset = 0x200;
-  const loadOffset = 0x300;
-  const total = loadOffset + size;
+  const loadOffset = 0;
+  const total = size;
   const bytes = new Uint8Array(total);
   const v = new DataView(bytes.buffer);
 

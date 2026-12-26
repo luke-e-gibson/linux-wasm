@@ -1,2 +1,2 @@
 FROM alpine:latest
-RUN apk add --no-cache fastfetch nodejs
+RUN apk add --no-cache fastfetch lua

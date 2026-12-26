@@ -8,7 +8,7 @@
             "contents": { "type": "fetch", "url": "/busybox.elf" },
             "precached": {
                 "url": "/busybox.elf.precache",
-                "hash": "c5e3176c26a8e13804366a20b161951f1eda8a0c6b8677a2919134c217377890"
+                "hash": "7c04d68dd2b69dda6bc997fb50d684f164e12e07dd982ec8ece8af0ee478d901"
             }
         },
         "usr/bin/hello": {
@@ -22,7 +22,7 @@
             "contents": { "type": "fetch", "url": "/lua.elf" },
             "precached": {
                 "url": "/lua.elf.precache",
-                "hash": "fd36d6970ba383036d88e4470d78d45525e187b7d9d9ab96fad3580d0d7d3843"
+                "hash": "cde32a7517d2d37768d17c08f76651dc156d925e88eb8c8956cf15e8e7f92613"
             }
         },
         "usr/bin/qjs": {
@@ -40,7 +40,7 @@
             "contents": { "type": "fetch", "url": "/fastfetch.elf" },
             "precached": {
                 "url": "/fastfetch.elf.precache",
-                "hash": "e671dbdf8fc3f256cba47bb7778e668ce89578dd1ea04b0890ce82b354a6d48c"
+                "hash": "5aee79e75ff63131b5e71e58eb41339cdef7494a81202d7c1fb59ee430fb2182"
             }
         }
     }

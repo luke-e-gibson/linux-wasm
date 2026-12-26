@@ -11,12 +11,17 @@
         },
         {
             "type": "cmd",
+            "cmd": "node --experimental-strip-types ${ROOT}/scripts/bake-precache.mjs"
+        },
+        {
+            "type": "cmd",
             "cmd": "node ${ROOT}/scripts/build-disk.mjs"
         }
     ],
     "artifacts": [
         { "file": "out/image.tar" },
         { "file": "out/image" },
+        { "file": "out/precache/precache.json" },
         { "file": "public/disk.disk" }
     ]
 }

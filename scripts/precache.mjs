@@ -12,6 +12,7 @@ import { setAssetLoader } from '../src/compiler/wasm.ts';
 import { TOOLCHAIN_VERSION } from '../src/cache/function-cache.ts';
 import {
   compileFunctions,
+  discoverFunctions,
   inExecutableSegment,
 } from '../src/compiler/precompile-functions.ts';
 
@@ -38,7 +39,7 @@ function defaultJobs() {
   const configured = process.env.PRECACHE_JOBS ?? process.env.JOBS;
   if (configured !== undefined && configured !== '') return parseJobs(configured);
   const cpus = typeof availableParallelism === 'function' ? availableParallelism() : 1;
-  return Math.max(1, Math.min(cpus, 8));
+  return Math.max(1, cpus);
 }
 
 function parseArgs(args) {
@@ -301,7 +302,8 @@ function workerMain() {
   parentPort.on('message', async (task) => {
     try {
       prepare();
-      const bytes = await translate(image.code, task.address, task.memoryBase, ranges);
+      const bytes = await translate(image.code, task.address, task.memoryBase, ranges,
+        '__lifted_self');
       parentPort.postMessage({ ok: true, bytes });
     } catch (error) {
       parentPort.postMessage({
@@ -319,16 +321,9 @@ async function main() {
     binaryBytes.byteOffset, binaryBytes.byteOffset + binaryBytes.byteLength);
   const image = loadElf(buffer);
   const { names, ranges } = symbols(new DataView(buffer));
-  const functions = new Map();
-  if (names.size === 0) {
-    console.log('Binary is stripped; following direct calls from the entry point.');
-    functions.set(image.entry, 'entry');
-  } else {
-    for (const [address, name] of names)
-      if (inExecutableSegment(image, address))
-        functions.set(address, name || `sub_${address.toString(16)}`);
-    if (!functions.has(image.entry)) functions.set(image.entry, 'entry');
-  }
+  const functions = discoverFunctions(image, new DataView(buffer), names);
+  if (names.size === 0)
+    console.log('Binary is stripped; using entry point and unwind tables.');
   setAssetLoader(async (name, url) => {
     const path = url instanceof URL
       ? fileURLToPath(url)
@@ -342,7 +337,8 @@ async function main() {
   const onFailure = (message) => console.error(message);
   let result;
   if (jobs <= 1) {
-    result = await compileFunctions(image, functions, ranges, translate,
+    result = await compileFunctions(image, functions, ranges, (code, address, base, fnRanges) =>
+      translate(code, address, base, fnRanges, '__lifted_self'),
       onProgress, onFailure);
   } else {
     console.log(`Precompiling with ${jobs} worker threads.`);

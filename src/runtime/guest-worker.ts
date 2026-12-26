@@ -14,7 +14,13 @@ self.onmessage = ({ data }) => {
     self.postMessage({ type: 'translate', pc, base, imageId });
     Atomics.wait(ctrl, 0, 0);
     if (ctrl[0] !== 1) throw new Error(`translation failed at 0x${pc.toString(16)}`);
-    return code.slice(0, ctrl[1]);
+    const bytes = code.slice(0, ctrl[1]);
+    if (ctrl[4] === 1) {
+      const low = BigInt(ctrl[2] >>> 0);
+      const high = BigInt(ctrl[3] >>> 0);
+      return { bytes, linkAddress: (high << 32n) | low };
+    }
+    return bytes;
   };
   const out = (text) => self.postMessage({ type: 'out', text });
   const loadFile = (path, url, executable) => {

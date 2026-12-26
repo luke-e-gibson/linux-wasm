@@ -83,7 +83,9 @@ export function parsePrecompiledBundle(input) {
     const wasm = bytes.subarray(fn.offset, end);
     if (!WebAssembly.validate(wasm))
       throw new Error(`invalid WebAssembly module at ${fn.guestAddress}`);
-    functions.set(address, { bytes: wasm, memoryBase: fn.memoryBase, name: fn.name ?? '' });
+  functions.set(address, {
+    bytes: wasm, memoryBase: fn.memoryBase, name: fn.name ?? '', linkAddress: address,
+  });
     bases.add(fn.memoryBase);
   }
   ranges.sort((a, b) => a[0] - b[0]);

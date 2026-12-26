@@ -26,7 +26,7 @@ export async function liftFunction(code, pc, ranges) {
   return lift(hex, Number(code.addr) + start, Number(pc));
 }
 
-export async function translate(code, pc, base, ranges) {
+export async function translate(code, pc, base, ranges, selfImport = null) {
   const ir = await liftFunction(code, pc, ranges);
   const name = `sub_${pc.toString(16)}`;
   const define = new RegExp(`define ptr @${name}\\(`);
@@ -35,8 +35,13 @@ export async function translate(code, pc, base, ranges) {
   // wasm call would return to the caller when the callee takes an indirect
   // jump, leaving the guest stack frame and call continuation out of sync.
   const body = `__lifted_body_${pc.toString(16)}`;
-  const rewritten = ir.replace(define, `define ptr @${body}(`) +
-    `\ndeclare ptr @${name}(ptr noalias, i64, ptr noalias)\n`;
+  const importName = selfImport ?? name;
+  let rewritten = ir.replace(define, `define ptr @${body}(`);
+  if (importName !== name) {
+    const references = new RegExp(`@${name}(?![0-9a-fA-F])`, 'g');
+    rewritten = rewritten.replace(references, `@${importName}`);
+  }
+  rewritten += `\ndeclare ptr @${importName}(ptr noalias, i64, ptr noalias)\n`;
   return compile(rewritten, body, base);
 }
 
@@ -61,7 +66,8 @@ export function symbols(v) {
   const section = (i) => u64(40) + i * v.getUint16(58, true);
   for (let i = 0; i < v.getUint16(60, true); i++) {
     const s = section(i);
-    if (v.getUint32(s + 4, true) !== 2) continue; // SHT_SYMTAB
+    const sectionType = v.getUint32(s + 4, true);
+    if (sectionType !== 2 && sectionType !== 11) continue; // SHT_SYMTAB, SHT_DYNSYM
     const strings = u64(section(v.getUint32(s + 40, true)) + 24);
     let currentFile = '';
     for (let p = u64(s + 24); p < u64(s + 24) + u64(s + 32); p += 24) {
@@ -80,7 +86,7 @@ export function symbols(v) {
       names.set(start, name);
       const source = (info >> 4) === 0 && currentFile ? currentFile : '';
       if (source) sources.set(start, source);
-      if (size > 0n) {
+      if (size > 0n && !ranges.some((range) => range.start === start && range.end === start + size)) {
         ranges.push({ start, end: start + size, name, source });
       }
     }
@@ -194,9 +200,13 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
     }
     return bundle;
   };
-  // Precached bundles are addressed by link-time address, so they only
-  // apply to static images for now; dynamic ones compile on demand.
-  const initialPrecached = image.elfType === 3 ? null : await loadPrecached(
+  // Precompiled bundles are keyed by link-time address; a biased dynamic
+  // image subtracts its load bias when looking up a function.
+  const precompiledBasesOf = (bundle, bias: bigint) => bundle
+    ? [...bundle.functions].map(([address, fn]) =>
+      [(address + bias).toString(), fn.memoryBase])
+    : [];
+  const initialPrecached = await loadPrecached(
     diskPrecacheSpec(disk, initialImageId), initialFingerprint);
   if (status.snapshot().phase === 'loading') status.setIdle('Ready');
   // Each process has its own loaded image set: every executable segment in
@@ -218,7 +228,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
       const end = start + BigInt(segment.bytes.length);
       if (registry.ranges.some((r) => r.start === start && r.end === end)) continue;
       registry.ranges.push({
-        imageId, start, end,
+        imageId, start, end, bias,
         code: { addr: start, bytes: segment.bytes },
         fingerprint, symbols: elfSymbols, precached,
       });
@@ -227,6 +237,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
   const rootRegistry = createRegistry();
   rootRegistry.images.set(initialImageId, {
     code: { addr: plan.mainBias + image.code.addr, bytes: image.code.bytes },
+    bias: plan.mainBias,
     fingerprint: initialFingerprint,
     symbols: initialSymbols,
     precached: initialPrecached,
@@ -235,6 +246,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
   if (interpImage) {
     rootRegistry.images.set(image.interp, {
       code: { addr: plan.interpBias + interpImage.code.addr, bytes: interpImage.code.bytes },
+      bias: plan.interpBias,
       fingerprint: binaryFingerprint(interpBuf),
       symbols: symbols(new DataView(interpBuf)),
       precached: null,
@@ -314,7 +326,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
     };
     const startWorker = ({ pid, snapshot = null, processControl = null, parentSignal = null,
       vforkSignal = null, registry = null }) => {
-      const ctrl = new Int32Array(new SharedArrayBuffer(8));
+      const ctrl = new Int32Array(new SharedArrayBuffer(24));
       const shared = new Uint8Array(new SharedArrayBuffer(16 << 20));
       const worker = new Worker(new URL('./guest-worker.ts', import.meta.url), { type: 'module' });
       const context = {
@@ -404,11 +416,8 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
                   bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
                 const executable = loadElf(executableBuffer);
                 const fingerprint = binaryFingerprint(executableBuffer);
-                const precached = executable.elfType === 3 ? null : await loadPrecached(
+                const precached = await loadPrecached(
                   diskPrecacheSpec(disk, data.path), fingerprint, data.path);
-                precompiledBases = precached
-                  ? [...precached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
-                  : [];
                 // Same deterministic kernel plan the guest computes for
                 // itself (see planLoad), so translation ranges line up.
                 let execInterp = null;
@@ -420,12 +429,14 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
                   execInterp = loadElf(execInterpBuf);
                 }
                 const execPlan = planLoad(executable, execInterp);
+                precompiledBases = precompiledBasesOf(precached, execPlan.mainBias);
                 // execve replaces the process's address space: start a fresh
                 // image set for this worker.
                 const registry: ImageRegistry = createRegistry();
                 context.registry = registry;
                 registry.images.set(data.path, {
                   code: { addr: execPlan.mainBias + executable.code.addr, bytes: executable.code.bytes },
+                  bias: execPlan.mainBias,
                   fingerprint,
                   symbols: symbols(new DataView(executableBuffer)),
                   precached,
@@ -435,6 +446,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
                 if (execInterp) {
                   registry.images.set(executable.interp, {
                     code: { addr: execPlan.interpBias + execInterp.code.addr, bytes: execInterp.code.bytes },
+                    bias: execPlan.interpBias,
                     fingerprint: binaryFingerprint(execInterpBuf),
                     symbols: symbols(new DataView(execInterpBuf)),
                     precached: null,
@@ -536,7 +548,8 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
             }
             const key = functionCacheKey(imageFingerprint, data.pc, data.base);
             let wasm = null;
-            const precached = precompiledFunction(targetImage.precached, data.pc);
+            const targetBias = targetImage.bias ?? 0n;
+            const precached = precompiledFunction(targetImage.precached, data.pc - targetBias);
             if (precached) {
               if (data.base !== precached.memoryBase)
                 throw new Error(`precompiled memory base mismatch at 0x${data.pc.toString(16)}`);
@@ -579,6 +592,16 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
             updateStats();
             context.shared.set(wasm);
             context.ctrl[1] = wasm.length;
+            if (precached) {
+              const linkAddress = precached.linkAddress ?? 0n;
+              context.ctrl[2] = Number(linkAddress & 0xffffffffn) | 0;
+              context.ctrl[3] = Number((linkAddress >> 32n) & 0xffffffffn) | 0;
+              context.ctrl[4] = 1;
+            } else {
+              context.ctrl[2] = 0;
+              context.ctrl[3] = 0;
+              context.ctrl[4] = 0;
+            }
             Atomics.store(context.ctrl, 0, 1);
           } catch (error) {
             outcome = `Failed to translate ${label}`;
@@ -596,9 +619,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
         segments, entry, phdr, argv, env, imageId: initialImageId, ctrl, code: shared, stdinBuffer,
         filesystemBuffer, snapshot, processControl, parentSignal, vforkSignal, disk,
         precompiledBases: snapshot?.process?.precompiledBases ??
-          (initialPrecached
-            ? [...initialPrecached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
-            : []),
+          precompiledBasesOf(initialPrecached, plan.mainBias),
       });
       return worker;
     };

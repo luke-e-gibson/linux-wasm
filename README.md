@@ -189,13 +189,33 @@ pnpm precompile public/lua.elf -o public
 The command writes a `.precache` bundle and updates `public/disk.json`. Use
 `-o` to choose an output directory; it defaults to `public/`.
 
-Precompilation runs in parallel using worker threads. It defaults to up to 8
-threads based on CPU count; override with `-j <threads>` or the
-`PRECACHE_JOBS` / `JOBS` environment variable:
+Precompilation runs in parallel using worker threads. It defaults to the
+number of logical CPU cores reported by the OS; override with `-j <threads>`
+or the `PRECACHE_JOBS` / `JOBS` environment variable:
 
 ```powershell
-pnpm precompile public/busybox.elf -o public -j 8
+pnpm precompile public/busybox.elf -o public -j 16
 ```
+
+## Precache a .disk image
+
+Bake precompiled bundles for every ELF binary in the unpacked image rootfs
+(all functions found in symbols, unwind tables, and entry points) and embed
+them in the streaming `.disk` index:
+
+```powershell
+pnpm precache:disk
+pnpm build:disk
+```
+
+`precache:disk` defaults to `docker-disk/out/image`, writes bundles and
+`precache.json` to `docker-disk/out/precache`, and uses all logical CPU cores
+with one shared worker pool. Use `-j <threads>`, `-o <dir>`, `--only <path>`,
+or `--dry-run` to control it. `build-disk` automatically picks up a sibling
+`precache/precache.json` (or pass `--precache-dir <dir>`); use
+`--no-precache` to ignore baked bundles. Both steps also run automatically as
+part of `pnpm build:native docker-image` with the interactive build tool's
+progress bar and ghost console.
 
 ## Tests
 

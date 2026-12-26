@@ -20,6 +20,8 @@
 // Options:
 //   -o, --output <file>     Output .disk (default public/disk.disk)
 //       --chunk-size <n>    File chunk size in bytes (default 262144)
+//       --precache-dir <d>  Bake manifest folder (default sibling precache/)
+//       --no-precache       Ignore any baked precache bundles
 //   -n, --dry-run           Report the plan without writing the .disk
 //   -h, --help              Show this help
 import { createHash } from 'node:crypto';
@@ -34,9 +36,10 @@ import {
   readlinkSync,
   readSync,
   readdirSync,
+  statSync,
   writeSync,
 } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,6 +57,8 @@ runtime range-fetches selectively.
 Options:
   -o, --output <file>     Output .disk (default public/disk.disk)
       --chunk-size <n>    File chunk size in bytes (default 262144)
+      --precache-dir <d>  Folder containing precache.json (default sibling precache/)
+      --no-precache       Ignore baked precache bundles
   -n, --dry-run           Report the plan without writing the .disk
   -h, --help              Show this help
 
@@ -68,6 +73,7 @@ function parseArgs(argv) {
   const opts = {
     positional: [], output: join(SCRIPT_ROOT, 'public', 'disk.disk'),
     chunkSize: DEFAULT_CHUNK_SIZE, dryRun: false, help: false,
+    precacheDir: null, precacheAuto: true,
   };
   for (let i = 0; i < argv.length; i++) {
     let arg = argv[i];
@@ -94,6 +100,14 @@ function parseArgs(argv) {
       case '-o':
       case '--output':
         opts.output = resolve(takeValue(arg));
+        break;
+      case '--precache-dir':
+        opts.precacheDir = resolve(takeValue(arg));
+        opts.precacheAuto = false;
+        break;
+      case '--no-precache':
+        opts.precacheDir = null;
+        opts.precacheAuto = false;
         break;
       case '--chunk-size': {
         const value = takeValue(arg);
@@ -186,6 +200,95 @@ function collectRootfs(rootDir, entries, skipped) {
     }
   };
   walk('');
+}
+
+// ---------------------------------------------------------------------------
+// Precache manifest
+// ---------------------------------------------------------------------------
+
+function hashFile(hostPath) {
+  const fd = openSync(hostPath, 'r');
+  try {
+    const hash = createHash('sha256');
+    const buffer = Buffer.alloc(1 << 20);
+    while (true) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      hash.update(buffer.subarray(0, read));
+    }
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function loadPrecacheManifest(rootfsDir, opts) {
+  let cacheDir = opts.precacheDir;
+  if (cacheDir === null) {
+    if (!opts.precacheAuto) return { cacheDir: null, bundles: {} };
+    const sibling = join(dirname(rootfsDir), 'precache');
+    if (!existsSync(join(sibling, 'precache.json'))) return { cacheDir: null, bundles: {} };
+    cacheDir = sibling;
+  }
+  const manifestPath = join(cacheDir, 'precache.json');
+  if (!existsSync(manifestPath)) {
+    throw new CliError(`precache manifest not found: ${manifestPath}`);
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch (error) {
+    throw new CliError(`${manifestPath}: invalid JSON: ${error.message}`);
+  }
+  if (!manifest || manifest.format !== 1 || !manifest.bundles ||
+      typeof manifest.bundles !== 'object' || Array.isArray(manifest.bundles)) {
+    throw new CliError(`${manifestPath}: unsupported precache manifest`);
+  }
+  const bundles = {};
+  for (const [relativePath, entry] of Object.entries(manifest.bundles)) {
+    if (!entry || typeof entry !== 'object' || typeof entry.file !== 'string' ||
+        !entry.file || typeof entry.hash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(entry.hash)) {
+      throw new CliError(`${manifestPath}: invalid bundle entry for ${relativePath}`);
+    }
+    const bundlePath = resolve(cacheDir, entry.file);
+    const relToCache = relative(cacheDir, bundlePath);
+    if (relToCache.startsWith('..') || relToCache.startsWith(sep)) {
+      throw new CliError(`${manifestPath}: bundle path escapes cache folder: ${entry.file}`);
+    }
+    bundles[relativePath.replace(/^\/+/, '')] = {
+      hostPath: bundlePath,
+      declaredHash: entry.hash,
+      binaryHash: typeof entry.binaryHash === 'string' ? entry.binaryHash : null,
+    };
+  }
+  return { cacheDir, bundles };
+}
+
+function attachPrecache(entries, cacheDir, precacheBundles) {
+  let attached = 0;
+  for (const [relativePath, entry] of entries) {
+    if (entry.type !== 'file') continue;
+    const bundle = precacheBundles[relativePath];
+    if (!bundle) continue;
+    if (!existsSync(bundle.hostPath)) {
+      throw new CliError(`precache bundle missing: ${bundle.hostPath}`);
+    }
+    if (bundle.binaryHash && entry.plan.sha256 !== bundle.binaryHash) {
+      throw new CliError(
+        `precache bundle for ${relativePath} is stale (binary hash mismatch); rebuild the cache`);
+    }
+    const size = statSync(bundle.hostPath).size;
+    if (!size) throw new CliError(`precache bundle is empty: ${bundle.hostPath}`);
+    const hash = hashFile(bundle.hostPath);
+    if (hash !== bundle.declaredHash) {
+      throw new CliError(
+        `precache bundle for ${relativePath} failed its hash check: ${bundle.hostPath}`);
+    }
+    entry.precached = { hostPath: bundle.hostPath, size, hash };
+    attached++;
+  }
+  return attached;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +448,16 @@ function main() {
   for (const entry of entries.values()) {
     if (entry.type !== 'file') continue;
     entry.plan = planFileChunks(entry.hostPath, opts.chunkSize);
+  }
+
+  const precache = loadPrecacheManifest(rootfsDir, opts);
+  const precached = attachPrecache(entries, precache.cacheDir, precache.bundles);
+  if (precached) {
+    console.log(
+      `Precache: ${precached} bundle(s) from ${precache.cacheDir} ` +
+      `(${Object.keys(precache.bundles).length} manifest entries)`);
+  } else {
+    console.log('Precache: none');
   }
 
   // The index length depends on the offsets inside it; iterate to a fixpoint.

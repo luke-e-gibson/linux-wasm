@@ -167,7 +167,7 @@ class ExecRequest {
   }
 }
 
-/** `translate(pc, base)` must synchronously return wasm bytes. */
+/** `translate(pc, base)` must synchronously return wasm bytes (or {bytes, linkAddress}). */
 export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = {},
   argv: string[] = ['program'], stdinBuffer = null, env: Record<string, string> = {},
   processHooks: ProcessHooks = {}) {
@@ -1896,6 +1896,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   }
 
   let pendingJump = null;
+  let selfTarget = null;
 
   function dispatch(pc) {
     let target = BigInt.asUintN(64, pc);
@@ -1905,10 +1906,20 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       if (!f) {
         const base = precompiledBases.get(target) ?? allocateBase();
         ensureMemory(base + SLOT);
-        const module = new WebAssembly.Module(translate(target, base, current.imageId));
+        const translation = translate(target, base, current.imageId);
+        const wasmBytes = translation instanceof Uint8Array ? translation : translation.bytes;
+        const linkAddress = translation instanceof Uint8Array ? null : translation.linkAddress;
+        const module = new WebAssembly.Module(wasmBytes);
+        const moduleBias = linkAddress === null ? 0n : target - linkAddress;
         const env = { memory };
-        for (const imp of WebAssembly.Module.imports(module))
-          if (imp.kind === 'function') env[imp.name] = resolve(imp.name);
+        const previousSelfTarget = selfTarget;
+        selfTarget = target;
+        try {
+          for (const imp of WebAssembly.Module.imports(module))
+            if (imp.kind === 'function') env[imp.name] = resolve(imp.name, moduleBias);
+        } finally {
+          selfTarget = previousSelfTarget;
+        }
         f = new WebAssembly.Instance(module, { env }).exports.__lifted_entry;
         funcs.set(target, f);
       }
@@ -1918,10 +1929,14 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     }
   }
 
-  function resolve(name) {
+  function resolve(name, bias = 0n) {
     let m;
+    if (name === '__lifted_self') {
+      const target = selfTarget;
+      return () => (dispatch(target), 0);
+    }
     if ((m = name.match(/^sub_([0-9a-f]+)$/))) {
-      const target = BigInt(`0x${m[1]}`);
+      const target = BigInt(`0x${m[1]}`) + bias;
       return () => (dispatch(target), 0);
     }
     if ((m = name.match(/^__remill_read_memory_(f?)(\d+)$/))) {

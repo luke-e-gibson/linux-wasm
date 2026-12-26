@@ -4,7 +4,7 @@ import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
 const PRECOMPILED_BASES_CAPACITY = 4 << 20;
 
 self.onmessage = ({ data }) => {
-  const { segments, entry, phdr, argv, env, applets, ctrl, code, stdinBuffer,
+  const { segments, entry, phdr, argv, env, imageId, ctrl, code, stdinBuffer,
     snapshot, filesystemBuffer, disk } = data;
   const fileHeaderSize = 16;
   let fileResponse;
@@ -40,18 +40,30 @@ self.onmessage = ({ data }) => {
     fileResponse = null;
     return { bytes, precompiledBases };
   };
-  const fork = (childSnapshot, childStatus, notifyParent) => {
+  // Tell the page a file was mmap'ed so it can register ELF code ranges.
+  const onMapFile = (path, addr, offset, length, prot) => {
+    const response = new SharedArrayBuffer(16);
+    const responseControl = new Int32Array(response, 0, 4);
+    Atomics.store(responseControl, 0, 0);
+    self.postMessage({
+      type: 'map-file', path, addr: addr.toString(), offset: offset.toString(),
+      length: length.toString(), prot, response,
+    });
+    Atomics.wait(responseControl, 0, 0);
+  };
+  const fork = (childSnapshot, childStatus, notifyParent, vforkSignal = null) => {
     const reply = new SharedArrayBuffer(8);
     const response = new Int32Array(reply);
     self.postMessage({ type: 'fork', snapshot: childSnapshot, childStatus,
-      notifyParent, reply });
+      notifyParent, vforkSignal, reply });
     Atomics.wait(response, 0, 0);
     return Atomics.load(response, 1);
   };
   try {
-    const status = createGuest(segments, translate, out, phdr, argv, stdinBuffer, env,
-        applets, {
-          fork, filesystemBuffer, loadFile, diskManifest: disk, precompiledBases: data.precompiledBases,
+    const status = createGuest(segments, translate, out, phdr, argv, stdinBuffer, env, {
+          fork, filesystemBuffer, loadFile, onMapFile, diskManifest: disk, initialImageId: imageId,
+          vforkSignal: data.vforkSignal ?? null,
+          precompiledBases: data.precompiledBases,
           onExec: (application) => self.postMessage({ type: 'executing', application }),
         }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });

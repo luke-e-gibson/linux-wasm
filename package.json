@@ -15,7 +15,9 @@
     "build:lua": "node scripts/build-native.mjs lua",
     "clean:native": "node scripts/build-native.mjs clean",
     "precompile": "node --experimental-strip-types scripts/precache.mjs",
-    "build-remill": "docker build --target artifacts -o native/remill/dist native/remill"
+    "build-remill": "docker build --target artifacts -o native/remill/dist native/remill",
+    "unpack:oci": "node scripts/unpack-oci.mjs docker-disk",
+    "build:disk": "node scripts/build-disk.mjs"
   },
   "devDependencies": {
     "typescript": "~7.1.2",

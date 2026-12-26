@@ -1,6 +1,6 @@
 // The runtime: guest memory, Remill intrinsics, syscalls and the dispatcher.
-import { VirtualFilesystem, type FilesystemNode } from './filesystem.ts';
-import { loadElf } from './linux.ts';
+import { VirtualFilesystem, isLazyFile, type FilesystemNode } from './filesystem.ts';
+import { loadElf, planLoad, type LoadPlan } from './linux.ts';
 
 const STATE = 1024; // where remill's State struct lives in wasm memory
 const SLOT = 65536; // memory given to each translated module
@@ -25,7 +25,7 @@ const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
   r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
 
 type PrecompiledBase = [string, number];
-type ProgramHeaderInfo = { addr?: bigint; count?: bigint };
+type ProgramHeaderInfo = { addr?: bigint; count?: bigint; base?: bigint; entry?: bigint };
 type NodeDescriptor = {
   kind: 'node';
   node: FilesystemNode;
@@ -124,11 +124,17 @@ type LoadFileResult = {
 };
 type ProcessHooks = {
   precompiledBases?: PrecompiledBase[];
+  // Absolute path of the image the guest was started from (e.g. /bin/busybox
+  // when runImage was given "bin/sh"); execve of it reuses the initial image.
+  initialImageId?: string;
   diskManifest?: unknown;
   filesystemBuffer?: SharedArrayBuffer | ArrayBuffer | null;
   loadFile?: (path: string, url: string, executable: boolean) => LoadFileResult;
+  onMapFile?: (path: string, addr: bigint, offset: bigint, length: bigint, prot: number) => void;
   fork?: (snapshot: any, childStatus: SharedArrayBuffer,
-    notifyParent: SharedArrayBuffer) => number;
+    notifyParent: SharedArrayBuffer, vforkSignal?: SharedArrayBuffer | null) => number;
+  // Set on a vfork child: signalled when it execs (or exits), unblocking the parent.
+  vforkSignal?: SharedArrayBuffer | null;
   onExec?: (application: string) => void;
 };
 
@@ -148,20 +154,24 @@ class ExecRequest {
   imageId: string;
   bytes: Uint8Array | null;
   precompiledBases: PrecompiledBase[] | null;
+  load: LoadPlan | null;
   constructor(argv: string[], env: Record<string, string>, imageId: string,
-    bytes: Uint8Array | null = null, precompiledBases: PrecompiledBase[] | null = null) {
+    bytes: Uint8Array | null = null, precompiledBases: PrecompiledBase[] | null = null,
+    load: LoadPlan | null = null) {
     this.argv = argv;
     this.env = env;
     this.imageId = imageId;
     this.bytes = bytes;
     this.precompiledBases = precompiledBases;
+    this.load = load;
   }
 }
 
 /** `translate(pc, base)` must synchronously return wasm bytes. */
 export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = {},
   argv: string[] = ['program'], stdinBuffer = null, env: Record<string, string> = {},
-  applets: string[] = [], processHooks: ProcessHooks = {}) {
+  processHooks: ProcessHooks = {}) {
+  const initialImageId = processHooks.initialImageId ?? '';
   const memory = new WebAssembly.Memory({ initial: 1024 });
   const precompiledBases = new Map();
   const reservedBases = new Set();
@@ -189,6 +199,17 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (requiredEnd) ensureMemory(requiredEnd);
   };
   setPrecompiledBases(processHooks.precompiledBases);
+  // Release a vforking parent once the child execs (or exits). Idempotent.
+  const signalVforkDone = () => {
+    const buffer = processHooks.vforkSignal;
+    if (!buffer) return;
+    const view = new Int32Array(buffer);
+    if (Atomics.load(view, 0) === 0) {
+      Atomics.store(view, 0, 1);
+      Atomics.notify(view, 0);
+    }
+  };
+
   const allocateBase = () => {
     let base = slot * SLOT;
     while (reservedBases.has(base)) base = ++slot * SLOT;
@@ -196,7 +217,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     ensureMemory(base + SLOT);
     return base;
   };
-  const filesystem = new VirtualFilesystem(applets, processHooks.diskManifest);
+  const filesystem = new VirtualFilesystem(processHooks.diskManifest);
   const filesystemBuffer = processHooks.filesystemBuffer;
   const filesystemControl = filesystemBuffer ? new Int32Array(filesystemBuffer, 0, 2) : null;
   const filesystemBytes = filesystemBuffer
@@ -211,7 +232,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   let imageSegments = segments;
   let imagePhdr = phdr;
   const makeProcess = (pid: number, parentPid: number): Process => ({
-    pid, parentPid, processGroup: pid, imageId: '/busybox', pages: new Map(),
+    pid, parentPid, processGroup: pid, imageId: initialImageId, pages: new Map(),
     precompiledBases: processHooks.precompiledBases ?? [],
     brk: 0x10000000n, mapped: 0x20000000n,
     signalMask: 0n, signalActions: new Map(), cwd: '/',
@@ -502,7 +523,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     store(address + 24n, 4, BigInt(node.mode));
     store(address + 28n, 4, 0n);
     store(address + 32n, 4, 0n);
-    const size = node.type === 'directory' ? 4096n : BigInt(node.data?.length ?? 0);
+    const size = node.type === 'directory' ? 4096n
+      : BigInt(node.data?.length ?? (node.type === 'file' ? node.size ?? 0 : 0));
     store(address + 48n, 8, size);
     store(address + 56n, 8, 4096n);
     store(address + 64n, 8, (size + 511n) / 512n);
@@ -759,15 +781,22 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     description.node.data = data;
     description.node.loaded = true;
     description.node.lazyURL = null;
+    description.node.disk = null;
+    description.node.size = data.length;
     description.offset = end;
     setNodeTimes(description.node, null, timestampNow());
     return { length: bytes.length };
   };
   const loadLazyFile = (path, node, executable = false) => {
-    if (!node.lazyURL) return node.loaded
+    if (!isLazyFile(node)) return node.loaded
       ? { bytes: node.data, precompiledBases: node.precompiledBases ?? [] }
       : { error: -2 };
-    const cached = lazyFileData.get(node.lazyURL);
+    // Legacy fetch files are keyed by URL, .disk files by where their
+    // first chunk lives (identical chunk dedications share the cache).
+    const cacheKey = node.disk
+      ? `${node.disk.source}@${node.disk.chunks[0]?.offset ?? 0}`
+      : node.lazyURL;
+    const cached = lazyFileData.get(cacheKey);
     if (cached && !node.loaded) {
       node.data = cached;
       node.loaded = true;
@@ -775,10 +804,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (node.loaded && !executable)
       return { bytes: node.data, precompiledBases: node.precompiledBases ?? [] };
     if (!processHooks.loadFile) return { error: -38 };
-    const result = processHooks.loadFile(path, node.lazyURL, executable);
+    const result = processHooks.loadFile(path, node.lazyURL ?? node.disk?.source, executable);
     if (result.error !== undefined) return { error: -result.error };
     if (!(result.bytes instanceof Uint8Array)) throw new Error(`invalid file response for ${path}`);
-    lazyFileData.set(node.lazyURL, result.bytes);
+    lazyFileData.set(cacheKey, result.bytes);
     if (!node.loaded) {
       node.data = result.bytes;
       node.loaded = true;
@@ -793,8 +822,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       return [
         path, {
           ...entry,
-          data: entry.lazyURL ? null : entry.data ? Array.from(entry.data) : null,
-          loaded: entry.lazyURL ? false : entry.loaded,
+          data: entry.lazyURL || entry.disk ? null : entry.data ? Array.from(entry.data) : null,
+          loaded: entry.lazyURL || entry.disk ? false : entry.loaded,
         },
       ];
     });
@@ -856,9 +885,24 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
 
   function syscallUnlocked(instructionPc) {
     const nr = get('rax'), a = get('rdi'), b = get('rsi'), c = get('rdx');
-    if (nr === 7n) { // poll
+    if (nr === 7n || nr === 271n) { // poll, ppoll
       if (b > 1024n) return -22n;
       const count = Number(b);
+      let timeout; // milliseconds; < 0 waits forever, 0 does not wait
+      if (nr === 7n) {
+        timeout = signed32(c);
+      } else {
+        // ppoll(fds, nfds, timespec *timeout, sigset *mask, sigsetsize)
+        if (get('r10') !== 0n && get('r8') !== 8n) return -22n;
+        if (c === 0n) timeout = -1;
+        else {
+          const seconds = BigInt.asIntN(64, load(c, 8));
+          const nanoseconds = BigInt.asIntN(64, load(c + 8n, 8));
+          if (seconds < 0n || nanoseconds < 0n || nanoseconds >= 1000000000n) return -22n;
+          timeout = Number(seconds) * 1000 + Math.ceil(Number(nanoseconds) / 1000000);
+          if (timeout > 2147483647) timeout = -1;
+        }
+      }
       const scan = () => {
         let ready = 0;
         for (let i = 0; i < count; i++) {
@@ -906,7 +950,6 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         return ready;
       };
       let ready = scan();
-      const timeout = signed32(c);
       if (ready === 0 && timeout !== 0 && stdinIndex) {
         const pollsStdin = Array.from({ length: count }, (_, i) =>
           signed32(load(a + 8n * BigInt(i), 4)) === 0 &&
@@ -988,6 +1031,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         node.data = new Uint8Array();
         node.loaded = true;
         node.lazyURL = null;
+        node.disk = null;
+        node.size = 0;
         setNodeTimes(node, null, timestampNow());
       }
       const fd = allocateFd();
@@ -1453,11 +1498,49 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (nr === 105n || nr === 106n) return a === 0n ? 0n : -1n;
     if (nr === 110n) return BigInt(current.parentPid); // getppid
     if (nr === 12n) return (current.brk = a > 0x10000000n ? a : current.brk); // brk
-    if (nr === 9n) { // mmap: anonymous memory only, never reused
-      if (!(get('r10') & 0x20n) || get('r10') & 0x10n) return -38n;
-      const addr = current.mapped;
-      current.mapped += (b + 4095n) & ~4095n;
+    if (nr === 9n) { // mmap(addr, len, prot, flags, fd, offset)
+      if (b === 0n) return -22n; // -EINVAL
+      const prot = Number(c & 7n);
+      const flags = get('r10');
+      const alignedLength = (b + 4095n) & ~4095n;
+      let addr;
+      if (flags & 0x10n || a !== 0n) { // MAP_FIXED or an explicit hint
+        addr = a & ~4095n;
+      } else {
+        addr = current.mapped;
+        current.mapped += alignedLength;
+      }
+      if (flags & 0x20n) { // MAP_ANONYMOUS: fresh zero pages
+        for (let p = addr >> 12n; p <= (addr + alignedLength - 1n) >> 12n; p++)
+          current.pages.delete(p);
+        return addr;
+      }
+      // File-backed: copy the file's bytes in (private semantics; writes
+      // land in the copied pages). This is how the dynamic linker maps
+      // shared libraries, so tell the runner about executable mappings.
+      const description = current.fds.get(signed32(get('r8')));
+      if (!description || description.kind !== 'node') return -9n; // -EBADF
+      if (description.node.type !== 'file') return -19n; // -ENODEV
+      if (!description.node.loaded) {
+        const loaded = loadLazyFile(description.path, description.node);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+      }
+      const data = description.node.data;
+      const base = Number(get('r9'));
+      const count = Number(b);
+      for (let i = 0; i < count; i++)
+        poke(addr + BigInt(i), base + i < data.length ? data[base + i] : 0);
+      if (prot & 1) processHooks.onMapFile?.(description.path, addr, get('r9'), b, prot);
       return addr;
+    }
+    if (nr === 318n) { // getrandom(buf, len, flags)
+      const count = Number(b);
+      if (count < 0) return -22n;
+      const bytes = new Uint8Array(count);
+      for (let i = 0; i < count; i += 65536)
+        globalThis.crypto.getRandomValues(bytes.subarray(i, Math.min(count, i + 65536)));
+      writeBytes(a, bytes);
+      return b;
     }
     if (nr === 10n || nr === 11n) return 0n; // mprotect, munmap
     if (nr === 158n) { // arch_prctl: thread-local storage base
@@ -1565,8 +1648,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       return fork(instructionPc, b);
     }
     if (nr === 57n) return fork(instructionPc);
+    if (nr === 58n) return fork(instructionPc, 0n, true); // vfork
+
     if (nr === 61n) return wait4(a, b, c);
-    if (nr === 59n) { // execve of a BusyBox applet symlink
+    if (nr === 59n) { // execve; re-execing the initial image reuses its segments
       const path = readCString(a);
       if (path === null) return -36n;
       const executable = pathAt(path);
@@ -1575,22 +1660,44 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const nextArgv = readStringVector(b);
       const nextEnvironment = readStringVector(c);
       if (!nextArgv || !nextEnvironment) return -14n;
-      const imageId = executable.path === '/bin/busybox' ? '/busybox' : executable.path;
+      const imageId = executable.path;
       let bytes = null;
       let precompiledBases = null;
-      if (imageId !== '/busybox') {
-        if (!executable.node.lazyURL) return -8n; // -ENOEXEC
+      let load = null;
+      if (imageId !== initialImageId) {
+        if (!isLazyFile(executable.node)) return -8n; // -ENOEXEC
         const loaded = loadLazyFile(executable.path, executable.node, true);
         if (loaded.error !== undefined) return BigInt(loaded.error);
         bytes = loaded.bytes.slice();
         precompiledBases = loaded.precompiledBases;
+        // Dynamic images need their interpreter mapped too, kernel-style;
+        // the runner computes the same deterministic plan independently.
+        let image = null;
+        try {
+          image = loadElf(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        } catch {
+          return -8n; // -ENOEXEC
+        }
+        if (image.elfType === 3) {
+          let interpImage = null;
+          if (image.interp) {
+            const interpPath = pathAt(image.interp);
+            if (!interpPath.node || interpPath.node.type !== 'file')
+              return BigInt(interpPath.error ?? -2);
+            const loadedInterp = loadLazyFile(interpPath.path, interpPath.node);
+            if (loadedInterp.error !== undefined) return BigInt(loadedInterp.error);
+            const interpBytes = loadedInterp.bytes.slice();
+            interpImage = loadElf(interpBytes.buffer);
+          }
+          load = planLoad(image, interpImage);
+        }
       }
       for (const fd of [...current.cloexec]) closeFd(fd);
       throw new ExecRequest(nextArgv.length ? nextArgv : [path],
         Object.fromEntries(nextEnvironment.map((entry) => {
           const separator = entry.indexOf('=');
           return separator < 0 ? [entry, ''] : [entry.slice(0, separator), entry.slice(separator + 1)];
-        })), imageId, bytes, precompiledBases);
+        })), imageId, bytes, precompiledBases, load);
     }
     if (nr === 96n) { // gettimeofday
       const now = Date.now();
@@ -1637,7 +1744,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     });
     const words = [BigInt(args.length), ...argPointers, 0n, ...envPointers, 0n,
       3n, imagePhdr.addr ?? 0n, 4n, 56n, 5n, imagePhdr.count ?? 0n,
-      6n, 4096n, 7n, 0n, 8n, 0n, 9n, entry,
+      6n, 4096n, 7n, imagePhdr.base ?? 0n, 8n, 0n, 9n, imagePhdr.entry ?? entry,
       11n, 0n, 12n, 0n, 13n, 0n, 14n, 0n,
       23n, 0n, 25n, random, 31n, argPointers[0] ?? 0n, 0n, 0n];
     words.forEach((word, i) => store(sp + 8n * BigInt(i), 8, word));
@@ -1665,7 +1772,11 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
             return error.status;
           }
           if (!(error instanceof ExecRequest)) throw error;
-          if (error.bytes) {
+          if (error.load) {
+            imageSegments = error.load.segments;
+            imagePhdr = error.load.phdr;
+            imageEntry = error.load.entry;
+          } else if (error.bytes) {
             const image = loadElf(error.bytes.buffer);
             imageSegments = image.segments;
             imagePhdr = image.phdr;
@@ -1685,16 +1796,20 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
           loadImage();
           initializeStack(imageEntry, error.argv, error.env);
           processHooks.onExec?.(applicationName(error.imageId, error.argv));
+          // A vfork child has now exec'd: its parent may continue.
+          signalVforkDone();
           pc = imageEntry;
         }
       }
     } finally {
       closeProcessPipes();
+      signalVforkDone();
     }
   }
 
-  function fork(instructionPc, childStack = 0n) {
+  function fork(instructionPc, childStack = 0n, vfork = false) {
     if (!processHooks.fork) return -38n;
+    const vforkSignal = vfork ? new SharedArrayBuffer(4) : null;
     const registers = new Uint8Array(memory.buffer, STATE, STATE_SIZE).slice();
     const registerView = new DataView(registers.buffer);
     registerView.setBigUint64(R.rax, 0n, true);
@@ -1733,14 +1848,20 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     const childStatus = new SharedArrayBuffer(8);
     let pid;
     try {
-      pid = processHooks.fork(snapshot, childStatus, current.childSignal);
+      pid = processHooks.fork(snapshot, childStatus, current.childSignal, vforkSignal);
     } catch (error) {
       for (const description of inherited.values())
         if (isPipeDescriptor(description)) releasePipe(description);
       throw error;
     }
-    if (pid > 0) current.children.set(pid, childStatus);
-    else {
+    if (pid > 0) {
+      current.children.set(pid, childStatus);
+      if (vforkSignal) {
+        // vfork: the parent stays suspended until the child execs or exits.
+        const view = new Int32Array(vforkSignal);
+        while (Atomics.load(view, 0) === 0) Atomics.wait(view, 0, 0);
+      }
+    } else {
       for (const description of inherited.values())
         if (isPipeDescriptor(description)) releasePipe(description);
     }

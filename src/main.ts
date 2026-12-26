@@ -1,7 +1,8 @@
 import "@xterm/xterm/css/xterm.css";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { runElf } from "./runtime/runner.ts";
+import { runImage } from "./runtime/runner.ts";
+import { fetchDiskIndex } from "./runtime/disk.ts";
 import type { TranspileSnapshot, TranspileStats } from "./runtime/status.ts";
 import { clearFunctionCache } from "./cache/function-cache.ts";
 import { clearPrecompiledCache } from "./cache/precompiled-cache.ts";
@@ -83,28 +84,17 @@ async function start() {
   term.loadAddon(fitAddon);
   fitAddon.fit();
 
-  //Load the busybox binary, the list of applets, and the disk image in parallel
-  const [elf, appletList, disk] = await Promise.all([
-    fetch("/busybox.elf").then((response) => {
-      if (!response.ok) throw new Error(`busybox.elf: HTTP ${response.status}`);
-      return response.arrayBuffer();
-    }),
-    fetch("/busybox-applets").then((response) => {
-      if (!response.ok)
-        throw new Error(`busybox-applets: HTTP ${response.status}`);
-      return response.text();
-    }),
-    fetch("/disk.json").then((response) => {
-      if (!response.ok) throw new Error(`disk.json: HTTP ${response.status}`);
-      return response.json();
-    }),
-  ]);
+  // Fetch the .disk index first (it sits at the front of the file); the
+  // executable's chunks and precache are range-fetched from the same file.
+  const disk = await fetchDiskIndex("/disk.disk");
 
-  // Start the ELF binary in an interactive shell, and connect the terminal to it.
-  // Send every key, including control characters and tab, straight through to
-  // the guest so BusyBox line editing and shell completion work.
-  const status = await runElf(
-    elf,
+  // Boot bin/sh from the disk in an interactive shell, and connect the
+  // terminal to it. Send every key, including control characters and tab,
+  // straight through to the guest so BusyBox line editing and shell
+  // completion work.
+  const status = await runImage(
+    disk,
+    "bin/sh",
     (t) => term.write(t),
     ["sh", "-i"],
     (writeInput) => {
@@ -123,8 +113,6 @@ async function start() {
       TERM: "xterm-256color",
       USER: "root",
     },
-    appletList.trim().split("\n"),
-    disk,
     renderStatus,
   );
   console.log("exit", status);

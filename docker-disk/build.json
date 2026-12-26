@@ -4,8 +4,19 @@
         {
             "type": "cmd",
             "cmd": "docker buildx build -f image.Dockerfile --output type=oci,dest=out/image.tar ."
+        },
+        {
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/unpack-oci.mjs . --force"
+        },
+        {
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/build-disk.mjs"
         }
     ],
     "artifacts": [
+        { "file": "out/image.tar" },
+        { "file": "out/image" },
+        { "file": "public/disk.disk" }
     ]
 }

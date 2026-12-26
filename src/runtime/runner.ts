@@ -1,8 +1,9 @@
 import { lift } from '../compiler/remill.ts';
 import { compile } from '../compiler/compile.ts';
-import { loadElf } from './linux.ts';
+import { loadElf, planLoad } from './linux.ts';
 import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.ts';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
+import { diskEntryPath, isDiskIndex, readDiskFile, resolveDiskPath, type DiskIndex } from './disk.ts';
 import { binaryFingerprint, functionCacheKey, openFunctionCache } from '../cache/function-cache.ts';
 import { loadPrecompiledBundle, precompiledFunction } from '../cache/precompiled-cache.ts';
 import { TranspileStatus, type TranspileSnapshot } from './status.ts';
@@ -102,13 +103,12 @@ function describeFunction(image, imageId, pc) {
   return `${location} (${details})`;
 }
 
-type DiskEntry = {
-  contents?: { url?: string };
-  precached?: any;
-};
-
-function precacheEntry(disk: { files?: Record<string, DiskEntry> } | null, url: string) {
-  return Object.values(disk?.files ?? {}).find((entry) => entry?.contents?.url === url);
+/** Precache spec for a .disk entry: a hashed byte range in the .disk file. */
+function diskPrecacheSpec(disk: DiskIndex, absolutePath: string) {
+  const precached = diskEntryPath(disk, absolutePath)?.precached;
+  return precached
+    ? { url: disk.source, hash: precached.hash, offset: precached.offset, length: precached.length }
+    : null;
 }
 
 function formatBytes(bytes: number) {
@@ -125,15 +125,38 @@ function preloadProgress(loaded: number, total: number | null) {
   return `Downloading precompiled functions: ${formatBytes(loaded)}`;
 }
 
-/** Run an ELF with precached modules and lazy on-demand translation. */
-export async function runElf(buf, out = console.log, argv = ['program'], attachInput = null,
-  env = {}, applets = [], disk: { files?: Record<string, DiskEntry> } | null = null,
+/**
+ * Run an executable linked into a .disk image: `runImage(alpine, "bin/sh")`.
+ * The executable named by `exePath` (symlinks inside the disk are followed)
+ * becomes the process's initial image; every other file, and this one's
+ * precached bundle, is range-fetched from the disk on demand.
+ */
+export async function runImage(disk: DiskIndex, exePath: string, out = console.log,
+  argv: string[] | null = null, attachInput = null, env = {},
   onStatus: (snapshot: TranspileSnapshot) => void = () => {}) {
   if (!crossOriginIsolated) throw new Error('set the COOP and COEP headers in vite.config');
+  if (!isDiskIndex(disk)) throw new Error('runImage requires a .disk index (see fetchDiskIndex)');
+  argv ??= [exePath.split('/').filter(Boolean).pop() ?? exePath];
   const status = new TranspileStatus(onStatus);
   status.setLoading();
+  const resolved = resolveDiskPath(disk, exePath);
+  const initialImageId = `/${resolved.path}`;
+  const elfBytes = await readDiskFile(disk, initialImageId);
+  const buf = elfBytes.buffer.slice(elfBytes.byteOffset, elfBytes.byteOffset + elfBytes.byteLength);
   const image = loadElf(buf);
-  const { entry, code, segments, phdr } = image;
+  // Kernel-style load: static images at their link addresses, dynamic ones
+  // biased with their interpreter mapped alongside (execution then starts
+  // in the interpreter, which is the dynamic linker).
+  let interpImage = null;
+  let interpBuf = null;
+  if (image.interp) {
+    const interpBytes = await readDiskFile(disk, image.interp);
+    interpBuf = interpBytes.buffer.slice(
+      interpBytes.byteOffset, interpBytes.byteOffset + interpBytes.byteLength);
+    interpImage = loadElf(interpBuf);
+  }
+  const plan = planLoad(image, interpImage);
+  const { entry, segments, phdr } = plan;
   const v = new DataView(buf);
   const initialSymbols = symbols(v);
   const initialFingerprint = binaryFingerprint(buf);
@@ -171,18 +194,52 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
     }
     return bundle;
   };
-  const initialPrecached = await loadPrecached(
-    precacheEntry(disk, '/busybox.elf')?.precached, initialFingerprint);
+  // Precached bundles are addressed by link-time address, so they only
+  // apply to static images for now; dynamic ones compile on demand.
+  const initialPrecached = image.elfType === 3 ? null : await loadPrecached(
+    diskPrecacheSpec(disk, initialImageId), initialFingerprint);
   if (status.snapshot().phase === 'loading') status.setIdle('Ready');
-  const images = new Map([['/busybox', {
-    code,
+  // Each process has its own loaded image set: every executable segment in
+  // its address space (kernel-loaded main + interpreter, plus anything its
+  // dynamic linker mmap'ed), so translation can find the image owning a pc.
+  // Separate processes may map *different* images at the same bias (all
+  // dynamic images start at DYNAMIC_BASE), so this must stay per process.
+  type ImageRegistry = { images: Map<string, any>; ranges: any[] };
+  const createRegistry = (): ImageRegistry => ({ images: new Map(), ranges: [] });
+  const cloneRegistry = (registry: ImageRegistry): ImageRegistry =>
+    ({ images: new Map(registry.images), ranges: [...registry.ranges] });
+  const registerElfRanges = (registry: ImageRegistry, imageId: string, elf: any,
+    bias: bigint, precached: any, elfBuf: any) => {
+    const elfSymbols = symbols(new DataView(elfBuf));
+    const fingerprint = binaryFingerprint(elfBuf);
+    for (const segment of elf.segments) {
+      if (!(segment.flags & 1) || !segment.bytes.length) continue;
+      const start = bias + segment.addr;
+      const end = start + BigInt(segment.bytes.length);
+      if (registry.ranges.some((r) => r.start === start && r.end === end)) continue;
+      registry.ranges.push({
+        imageId, start, end,
+        code: { addr: start, bytes: segment.bytes },
+        fingerprint, symbols: elfSymbols, precached,
+      });
+    }
+  };
+  const rootRegistry = createRegistry();
+  rootRegistry.images.set(initialImageId, {
+    code: { addr: plan.mainBias + image.code.addr, bytes: image.code.bytes },
     fingerprint: initialFingerprint,
     symbols: initialSymbols,
     precached: initialPrecached,
-  }]]);
-  const lazyFiles = new Map();
-  for (const [path, file] of Object.entries(disk?.files ?? {})) {
-    if (typeof file?.contents?.url === 'string') lazyFiles.set(`/${path}`, file.contents.url);
+  });
+  registerElfRanges(rootRegistry, initialImageId, image, plan.mainBias, initialPrecached, buf);
+  if (interpImage) {
+    rootRegistry.images.set(image.interp, {
+      code: { addr: plan.interpBias + interpImage.code.addr, bytes: interpImage.code.bytes },
+      fingerprint: binaryFingerprint(interpBuf),
+      symbols: symbols(new DataView(interpBuf)),
+      precached: null,
+    });
+    registerElfRanges(rootRegistry, image.interp, interpImage, plan.interpBias, null, interpBuf);
   }
   let cacheReady;
   const getCacheReady = () => {
@@ -244,16 +301,26 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
           Atomics.notify(signal, 0);
         }
       }
+      if (context.vforkSignal) {
+        // The child ended before (or without) signalling its vfork parent.
+        const vfork = new Int32Array(context.vforkSignal);
+        Atomics.store(vfork, 0, 1);
+        Atomics.notify(vfork, 0);
+      }
       if (workers.delete(context.worker)) updateStats();
       status.stopExecuting(context);
       context.worker.terminate();
       cleanupWhenIdle();
     };
-    const startWorker = ({ pid, snapshot = null, processControl = null, parentSignal = null }) => {
+    const startWorker = ({ pid, snapshot = null, processControl = null, parentSignal = null,
+      vforkSignal = null, registry = null }) => {
       const ctrl = new Int32Array(new SharedArrayBuffer(8));
       const shared = new Uint8Array(new SharedArrayBuffer(16 << 20));
       const worker = new Worker(new URL('./guest-worker.ts', import.meta.url), { type: 'module' });
-      const context = { worker, pid, ctrl, shared, processControl, parentSignal };
+      const context = {
+        worker, pid, ctrl, shared, processControl, parentSignal, vforkSignal,
+        registry: registry ?? createRegistry(),
+      };
       workers.set(worker, context);
       updateStats();
       if (pid === 1) rootWorker = worker;
@@ -274,50 +341,107 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
           out(data.text);
           return;
         }
+        if (data.type === 'map-file') {
+          // The guest's dynamic linker just mmap'ed part of a file: if it
+          // is an ELF, register its executable segments at this bias so
+          // translation can find code living outside the main image.
+          const responseControl = new Int32Array(data.response, 0, 4);
+          try {
+            const cacheKey = `${disk.source}@${data.path}`;
+            let bytes = loadedFiles.get(cacheKey);
+            if (!bytes) {
+              bytes = await readDiskFile(disk, data.path);
+              loadedFiles.set(cacheKey, bytes);
+            }
+            const elfBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            let elf = null;
+            try { elf = loadElf(elfBuf); } catch { /* not an ELF file */ }
+            if (elf) {
+              const addr = BigInt(data.addr), offset = BigInt(data.offset), length = BigInt(data.length);
+              for (const segment of elf.segments) {
+                if (!(segment.flags & 1)) continue;
+                const segStart = BigInt(segment.offset);
+                const segEnd = segStart + BigInt(segment.bytes.length);
+                if (segEnd <= offset || segStart >= offset + length) continue;
+                // File offset `offset` landed at `addr`, so every segment
+                // of this file is biased by (addr - offset).
+                registerElfRanges(context.registry, data.path, elf, addr - offset, null, elfBuf);
+              }
+            }
+          } catch (error) {
+            console.warn(`map-file ${data.path} failed: ${error.message}\n`);
+          }
+          Atomics.store(responseControl, 0, 1);
+          Atomics.notify(responseControl, 0);
+          return;
+        }
         if (data.type === 'load-file') {
           const responseControl = new Int32Array(data.response, 0, 4);
           const activity = status.begin(`Loading ${data.path}...`);
           let errno = 5;
           let precompiledBases = [];
           try {
-            const allowedURL = lazyFiles.get(data.path);
-            if (!allowedURL || allowedURL !== data.url) {
+            if (!diskEntryPath(disk, data.path) || data.url !== disk.source) {
               errno = 2;
               throw new Error(`unlisted disk file: ${data.path}`);
             }
-            let bytes = loadedFiles.get(data.url);
+            const cacheKey = `${disk.source}@${data.path}`;
+            let bytes = loadedFiles.get(cacheKey);
             if (!bytes) {
               status.update(activity, `Downloading ${data.path}...`);
-              const response = await fetch(data.url);
-              if (!response.ok) {
-                errno = response.status === 404 ? 2 : 5;
-                throw new Error(`${data.url}: HTTP ${response.status}`);
-              }
-              bytes = new Uint8Array(await response.arrayBuffer());
+              // Stream just this file's chunks out of the .disk.
+              bytes = await readDiskFile(disk, data.path);
               status.update(activity, `Loading ${data.path}...`);
             }
             if (bytes.length > MAX_LAZY_FILE_SIZE) {
               errno = 27;
               throw new Error(`${data.path} exceeds the ${MAX_LAZY_FILE_SIZE}-byte lazy-file limit`);
             }
-            loadedFiles.set(data.url, bytes);
+            loadedFiles.set(cacheKey, bytes);
             if (data.executable) {
               try {
                 const executableBuffer = bytes.buffer.slice(
                   bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
                 const executable = loadElf(executableBuffer);
                 const fingerprint = binaryFingerprint(executableBuffer);
-                const precached = await loadPrecached(
-                  precacheEntry(disk, data.url)?.precached, fingerprint, data.path);
+                const precached = executable.elfType === 3 ? null : await loadPrecached(
+                  diskPrecacheSpec(disk, data.path), fingerprint, data.path);
                 precompiledBases = precached
                   ? [...precached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
                   : [];
-                images.set(data.path, {
-                  code: executable.code,
+                // Same deterministic kernel plan the guest computes for
+                // itself (see planLoad), so translation ranges line up.
+                let execInterp = null;
+                let execInterpBuf = null;
+                if (executable.interp) {
+                  const interpBytes = await readDiskFile(disk, executable.interp);
+                  execInterpBuf = interpBytes.buffer.slice(
+                    interpBytes.byteOffset, interpBytes.byteOffset + interpBytes.byteLength);
+                  execInterp = loadElf(execInterpBuf);
+                }
+                const execPlan = planLoad(executable, execInterp);
+                // execve replaces the process's address space: start a fresh
+                // image set for this worker.
+                const registry: ImageRegistry = createRegistry();
+                context.registry = registry;
+                registry.images.set(data.path, {
+                  code: { addr: execPlan.mainBias + executable.code.addr, bytes: executable.code.bytes },
                   fingerprint,
                   symbols: symbols(new DataView(executableBuffer)),
                   precached,
                 });
+                registerElfRanges(registry, data.path, executable, execPlan.mainBias,
+                  precached, executableBuffer);
+                if (execInterp) {
+                  registry.images.set(executable.interp, {
+                    code: { addr: execPlan.interpBias + execInterp.code.addr, bytes: execInterp.code.bytes },
+                    fingerprint: binaryFingerprint(execInterpBuf),
+                    symbols: symbols(new DataView(execInterpBuf)),
+                    precached: null,
+                  });
+                  registerElfRanges(registry, executable.interp, execInterp,
+                    execPlan.interpBias, null, execInterpBuf);
+                }
               } catch (error) {
                 errno = 8;
                 throw new Error(`${data.path} cannot be executed: ${error.message}`);
@@ -331,7 +455,7 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
               console.warn(`Warning: too many precompiled functions for ${data.path}; using on-demand compilation.\n`);
               precompiledBases = [];
               metadata = new TextEncoder().encode('[]');
-              images.get(data.path).precached = null;
+              context.registry.images.get(data.path).precached = null;
             }
             new Uint8Array(data.response, fileHeaderSize + bytes.length, metadata.length)
               .set(metadata);
@@ -361,6 +485,9 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
                 snapshot: data.snapshot,
                 processControl: data.childStatus,
                 parentSignal: data.notifyParent,
+                vforkSignal: data.vforkSignal ?? null,
+                // fork copies the parent's address space, including its images.
+                registry: cloneRegistry(context.registry),
               });
               Atomics.store(reply, 1, childPid);
             } catch (error) {
@@ -391,9 +518,13 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
         }
         try {
           // The total isn't known up front: functions are found as they're called.
-          const targetImage = images.get(data.imageId);
+          // The owning image is whichever mapped segment contains this pc
+          // (the dynamic linker maps libraries outside the main image).
+          const range = [...context.registry.ranges].reverse()
+            .find((r) => data.pc >= r.start && data.pc < r.end);
+          const targetImage = range ?? context.registry.images.get(data.imageId);
           if (!targetImage) throw new Error(`no loaded executable image ${data.imageId}`);
-          const label = describeFunction(targetImage, data.imageId, data.pc);
+          const label = describeFunction(targetImage, range?.imageId ?? data.imageId, data.pc);
           const activity = status.begin(`Translating ${label}...`);
           let outcome = `Translated ${label}`;
           try {
@@ -462,8 +593,8 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
         Atomics.notify(context.ctrl, 0);
       }
       worker.postMessage({
-        segments, entry, phdr, argv, env, applets, ctrl, code: shared, stdinBuffer,
-        filesystemBuffer, snapshot, processControl, parentSignal, disk,
+        segments, entry, phdr, argv, env, imageId: initialImageId, ctrl, code: shared, stdinBuffer,
+        filesystemBuffer, snapshot, processControl, parentSignal, vforkSignal, disk,
         precompiledBases: snapshot?.process?.precompiledBases ??
           (initialPrecached
             ? [...initialPrecached.functions].map(([address, fn]) => [address.toString(), fn.memoryBase])
@@ -492,6 +623,6 @@ export async function runElf(buf, out = console.log, argv = ['program'], attachI
       };
       inputSubscription = attachInput(writeInput);
     }
-    startWorker({ pid: 1 });
+    startWorker({ pid: 1, registry: rootRegistry });
   });
 }

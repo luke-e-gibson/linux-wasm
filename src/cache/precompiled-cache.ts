@@ -141,6 +141,14 @@ export async function loadPrecompiledBundle(spec: any, binaryHash: string,
     onWarning('invalid precached URL or hash');
     return null;
   }
+  // A precache spec may instead point at a byte range inside a .disk file.
+  const ranged = spec.offset !== undefined || spec.length !== undefined;
+  if (ranged && (!Number.isSafeInteger(spec.offset) || spec.offset < 0 ||
+      !Number.isSafeInteger(spec.length) || spec.length < 0)) {
+    onWarning('invalid precached range');
+    return null;
+  }
+  const cacheKey = ranged ? `${spec.url}@${spec.offset}+${spec.length}` : spec.url;
 
   let storage = services.storage;
   try {
@@ -159,17 +167,17 @@ export async function loadPrecompiledBundle(spec: any, binaryHash: string,
     }
     if (storage) {
       try {
-        const cached = await storage.get(spec.url);
+        const cached = await storage.get(cacheKey);
         if (cached) {
           if (cached.hash === spec.hash && cached.binaryHash === binaryHash &&
               cached.toolchainVersion === TOOLCHAIN_VERSION) {
             try {
               return await verifyPrecompiledBundle(cached.bytes, spec.hash, binaryHash);
             } catch {
-              await storage.delete(spec.url);
+              await storage.delete(cacheKey);
             }
           } else {
-            await storage.delete(spec.url);
+            await storage.delete(cacheKey);
           }
         }
       } catch (error) {
@@ -181,14 +189,20 @@ export async function loadPrecompiledBundle(spec: any, binaryHash: string,
 
     const fetcher = services.fetcher ?? globalThis.fetch;
     if (typeof fetcher !== 'function') throw new Error('fetch is unavailable');
-    const response = await fetcher(spec.url);
+    const response = ranged
+      ? await fetcher(spec.url, { headers: { Range: `bytes=${spec.offset}-${spec.offset + spec.length - 1}` } })
+      : await fetcher(spec.url);
     if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
-    const bytes = await readResponse(response, onProgress);
+    let bytes = await readResponse(response, onProgress);
+    if (ranged && response.status === 200) {
+      // Server ignored the Range header: slice the bundle out of the body.
+      bytes = bytes.subarray(spec.offset, spec.offset + spec.length);
+    }
     const bundle = await verifyPrecompiledBundle(bytes, spec.hash, binaryHash);
     if (storage) {
       try {
         await storage.put({
-          url: spec.url,
+          url: cacheKey,
           hash: spec.hash,
           binaryHash,
           toolchainVersion: TOOLCHAIN_VERSION,

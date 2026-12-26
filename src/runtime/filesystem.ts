@@ -1,3 +1,5 @@
+import { isDiskIndex, type DiskFileEntry as DiskImageFileEntry, type DiskIndex } from './disk.ts';
+
 const DIRECTORIES = [
   '/bin', '/dev', '/etc', '/home', '/mnt', '/opt', '/proc', '/proc/self',
   '/root', '/run', '/sbin', '/sys', '/tmp', '/usr', '/usr/bin', '/usr/local',
@@ -28,9 +30,20 @@ type FileNode = Timestamps & {
   mode: number;
   data: Uint8Array | null;
   lazyURL: string | null;
+  // Bytes live in a .disk file: fetched chunk-by-chunk only on first use.
+  disk?: {
+    source: string;
+    chunks: Array<{ offset: number; length: number; sha256?: string }>;
+    precached?: { offset: number; length: number; hash: string };
+  } | null;
+  size?: number;
   loaded: boolean;
   precompiledBases?: Array<[string, number]>;
 };
+
+export function isLazyFile(node: FileNode): boolean {
+  return Boolean(node.lazyURL || node.disk);
+}
 
 type DeviceNode = Timestamps & {
   ino: number;
@@ -109,23 +122,16 @@ export class VirtualFilesystem {
   nodes = new Map<string, FilesystemNode>();
   nextInode = 1;
 
-  constructor(applets: string[] = [], diskManifest: unknown = null) {
+  constructor(diskManifest: unknown = null) {
     this.addDirectory('/');
     for (const path of DIRECTORIES) this.addDirectory(path);
-    this.addFile('/bin/busybox', new Uint8Array(), 0o755);
-    this.addSymlink('/usr/bin/busybox', '/bin/busybox');
-    for (const applet of applets) {
-      if (!applet || applet.includes('/') || applet === '.' || applet === '..' || applet === 'busybox') continue;
-      this.addSymlink(`/bin/${applet}`, '/bin/busybox');
-      this.addSymlink(`/usr/bin/${applet}`, '/bin/busybox');
-    }
     this.addFile('/etc/passwd', 'root:x:0:0:root:/root:/bin/sh\n');
     this.addFile('/etc/group', 'root:x:0:\n');
     this.addFile('/etc/hostname', 'linux-wasm\n');
     this.addDevice('/dev/null', 'null');
     this.addDevice('/dev/zero', 'zero');
-    this.addSymlink('/proc/self/exe', '/bin/busybox');
-    this.addManifestFiles(diskManifest);
+    if (isDiskIndex(diskManifest)) this.addDiskFiles(diskManifest);
+    else this.addManifestFiles(diskManifest);
   }
 
   addManifestFiles(manifest: unknown) {
@@ -153,6 +159,61 @@ export class VirtualFilesystem {
         if (!existing) this.addDirectory(directory);
       }
       this.addLazyFile(path, entry.contents.url, entry.mode);
+    }
+  }
+
+  ensureParentDirectories(parts: string[]) {
+    let directory = '';
+    for (const part of parts.slice(0, -1)) {
+      directory += `/${part}`;
+      const existing = this.nodes.get(directory);
+      if (existing && existing.type !== 'directory') {
+        throw new Error(`disk entry parent is not a directory: ${directory}`);
+      }
+      if (!existing) this.addDirectory(directory);
+    }
+  }
+
+  /** Add every entry of a parsed .disk index; file bytes stay on the server. */
+  addDiskFiles(index: DiskIndex) {
+    if (typeof index.source !== 'string' || !index.source) {
+      throw new Error('disk index has no source to fetch chunks from');
+    }
+    const applyMtime = (path: string, mtime?: number) => {
+      if (!mtime) return;
+      const node = this.nodes.get(path);
+      if (node) node.mtimeSec = mtime;
+    };
+    for (const relativePath of Object.keys(index.entries).sort()) {
+      const entry = index.entries[relativePath];
+      const parts = relativePath.split('/');
+      if (!relativePath || relativePath.startsWith('/') || relativePath.includes('\0') ||
+          parts.some((part) => !part || part === '.' || part === '..' || part.includes('\\'))) {
+        throw new Error(`invalid disk path: ${relativePath}`);
+      }
+      const path = `/${relativePath}`;
+      this.ensureParentDirectories(parts);
+      if (entry.type === 'directory') {
+        const existing = this.nodes.get(path);
+        if (existing && existing.type !== 'directory') {
+          throw new Error(`disk directory conflicts with a file: ${path}`);
+        }
+        this.addDirectory(path, entry.mode & 0o7777);
+        applyMtime(path, entry.mtime);
+      } else if (entry.type === 'symlink') {
+        const existing = this.nodes.get(path);
+        if (existing?.type === 'directory' &&
+            [...this.nodes.keys()].some((key) => key.startsWith(`${path}/`))) {
+          throw new Error(`disk symlink conflicts with a directory: ${path}`);
+        }
+        this.addSymlink(path, entry.target);
+      } else {
+        if (this.nodes.get(path)?.type === 'directory') {
+          throw new Error(`disk file conflicts with a directory: ${path}`);
+        }
+        this.addDiskFile(path, index.source, entry);
+        applyMtime(path, entry.mtime);
+      }
     }
   }
 
@@ -185,6 +246,8 @@ export class VirtualFilesystem {
       mode: 0o100000 | mode,
       data: data.slice(),
       lazyURL: null,
+      disk: null,
+      size: data.length,
       loaded: true,
       ...currentTimestamps(),
     });
@@ -198,6 +261,22 @@ export class VirtualFilesystem {
       mode: 0o100000 | mode,
       data: null,
       lazyURL: url,
+      disk: null,
+      loaded: false,
+      ...currentTimestamps(),
+    });
+  }
+
+  addDiskFile(path: string, source: string, entry: DiskImageFileEntry) {
+    const normalized = normalizePath(path);
+    this.nodes.set(normalized, {
+      ino: this.nextInode++,
+      type: 'file',
+      mode: 0o100000 | (entry.mode & 0o7777),
+      data: null,
+      lazyURL: null,
+      disk: { source, chunks: entry.chunks, precached: entry.precached },
+      size: entry.size,
       loaded: false,
       ...currentTimestamps(),
     });

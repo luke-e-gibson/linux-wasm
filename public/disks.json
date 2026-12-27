@@ -1,0 +1,6 @@
+{
+    "disks": [
+        {"name": "Alpine Linux", "url": "/alpine.disk"},
+        {"name": "Debian", "url": "/debian.disk"}
+    ]
+}

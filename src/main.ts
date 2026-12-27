@@ -84,40 +84,42 @@ async function start() {
   term.loadAddon(fitAddon);
   fitAddon.fit();
 
-  // Fetch the .disk index first (it sits at the front of the file); the
-  // executable's chunks and precache are range-fetched from the same file.
-  const isLocalhost = window.location.hostname === "locaalhost";
-  const diskUrl = isLocalhost ? "/disk.disk" : "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUzcHSuQCwuERd8pP4L5kW3hlgHarfBbJcIUxV";
-  const disk = await fetchDiskIndex(diskUrl);
+  const disks: { name: string; url: string }[] = await fetch("/disks.json").then((res) => res.json()).then((data) => data.disks);
+  const diskSelect = document.getElementById("disk-select") as HTMLSelectElement;
+  diskSelect.innerHTML = disks.map((disk) => `<option value="${disk.url}">${disk.name}</option>`).join("");
 
-  // Boot bin/sh from the disk in an interactive shell, and connect the
-  // terminal to it. Send every key, including control characters and tab,
-  // straight through to the guest so BusyBox line editing and shell
-  // completion work.
-  const status = await runImage(
-    disk,
-    "bin/sh",
-    (t) => term.write(t),
-    ["sh", "-i"],
-    (writeInput) => {
-      return term.onData((data) => {
-        writeInput(data);
-      });
-    },
-    {
-      HOME: "/home",
-      LANG: "C",
-      LOGNAME: "root",
-      PATH: "/bin:/usr/bin:/sbin:/usr/sbin",
-      PS1: "root@linux-wasm:$PWD$ ",
-      PWD: "/",
-      SHELL: "/bin/sh",
-      TERM: "xterm-256color",
-      USER: "root",
-    },
-    renderStatus,
-  );
-  console.log("exit", status);
+  const startVmButton = document.getElementById("start-vm") as HTMLButtonElement;
+  startVmButton.addEventListener("click", async () => {
+    startVmButton.disabled = true;
+    diskSelect.disabled = true;
+
+    // Fetch the .disk index first (it sits at the front of the file); the
+    // executable's chunks and precache are range-fetched from the same file.
+    const isLocalhost = window.location.hostname === "localhost";
+    const diskUrl = isLocalhost ? diskSelect.value : "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUzcHSuQCwuERd8pP4L5kW3hlgHarfBbJcIUxV";
+    const disk = await fetchDiskIndex(diskUrl);
+
+    // Boot bin/sh from the disk in an interactive shell, and connect the
+    // terminal to it. Send every key, including control characters and tab,
+    // straight through to the guest so BusyBox line editing and shell
+    // completion work.
+    const status = await runImage(
+      disk,
+      "bin/sh",
+      (t) => term.write(t),
+      ["sh", "-i"],
+      (writeInput) => {
+        return term.onData((data) => {
+          writeInput(data);
+        });
+      },
+      {
+       
+      },
+      renderStatus,
+    );
+    console.log("exit", status);
+  })
 }
 
 document.addEventListener("DOMContentLoaded", () => start());

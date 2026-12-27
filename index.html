@@ -143,8 +143,12 @@
 
   <main id="terminal-container">
     <div class="controls">
-      <button id="clear-cache" type="button">Clear compiled function cache</button>
+      <select id="disk-select">
+        <option>Loading</option>
+      </select>
+      <button id="start-vm" type="button">Start VM</button>
       <button id="restart-vm" type="button">Restart VM</button>
+      <button id="clear-cache" type="button">Clear compiled function cache</button>
     </div>
     <div id="terminal"></div>
   </main>

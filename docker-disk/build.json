@@ -28,28 +28,28 @@
         },
         {
             "type": "sub-build",
-            "sub-package": "arch-disk",
+            "sub-package": "busybox-disk",
             "build": [
                 {
                     "type": "cmd",
-                    "cmd": "docker buildx build -f arch.Dockerfile --output type=oci,dest=out/arch/image.tar ."
+                    "cmd": "docker buildx build -f busybox.Dockerfile --output type=oci,dest=out/busybox/image.tar ."
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/arch/image.tar --force"
+                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/busybox/image.tar --force"
                 },
                 {
                     "type": "cmd",
-                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/arch/image"
+                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/busybox/image"
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/arch/image --precache-dir ${ROOT}/docker-disk/out/arch/precache --output ${ROOT}/public/arch.disk"
+                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/busybox/image --precache-dir ${ROOT}/docker-disk/out/busybox/precache --output ${ROOT}/public/busybox.disk"
                 },
                 {
                     "type": "copy",
-                    "src": "${ROOT}/public/arch.disk",
-                    "dest": "${ROOT}/public/disk.disk"
+                    "src": "${ROOT}/public/busybox.disk",
+                    "dest": "${ROOT}/public/busybox.disk"
                 }
             ]
         }
@@ -71,22 +71,19 @@
             "file": "public/alpine.disk"
         },
         {
-            "file": "out/arch/image.tar"
+            "file": "out/busybox/image.tar"
         },
         {
-            "file": "out/arch/image"
+            "file": "out/busybox/image"
         },
         {
-            "file": "out/arch/precache"
+            "file": "out/busybox/precache"
         },
         {
-            "file": "out/arch/precache/precache.json"
+            "file": "out/busybox/precache/precache.json"
         },
         {
-            "file": "public/arch.disk"
-        },
-        {
-            "file": "public/disk.disk"
+            "file": "public/busybox.disk"
         }
     ]
 }

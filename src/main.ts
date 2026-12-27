@@ -86,7 +86,7 @@ async function start() {
 
   const disks: { name: string; url: string; init: string }[] = await fetch("/disks.json").then((res) => res.json()).then((data) => data.disks);
   const diskSelect = document.getElementById("disk-select") as HTMLSelectElement;
-  diskSelect.innerHTML = disks.map((disk) => `<option value="${disk.url}">${disk.name}</option>`).join("");
+  diskSelect.innerHTML = `<option value="" disabled selected>Select Disk</option>` + disks.map((disk) => `<option value="${disk.url}">${disk.name}</option>`).join("");
 
   const startVmButton = document.getElementById("start-vm") as HTMLButtonElement;
   startVmButton.addEventListener("click", async () => {

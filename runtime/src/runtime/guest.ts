@@ -1462,7 +1462,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   function syscallUnlocked(instructionPc) {
     const nr = get('rax'), a = get('rdi'), b = get('rsi'), c = get('rdx');
     if (nr === 56n || nr === 435n || nr === 158n || nr === 218n)
-      console.error('SYSCALL', nr.toString(), a.toString(16), b.toString(16), c.toString(16));
+      out(`[SYSCALL ${nr} ${a.toString(16)} ${b.toString(16)} ${c.toString(16)}]\n`);
     if (nr === 7n || nr === 271n) { // poll, ppoll
       if (b > 1024n) return -22n;
       const count = Number(b);

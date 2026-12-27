@@ -1,0 +1,8 @@
+# Shell scripts, Python, CMake and Dockerfiles are copied into Linux
+# containers/images, so they must keep LF line endings even on Windows checkouts.
+.gitattributes text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.cmake text eol=lf
+Dockerfile text eol=lf
+*.Dockerfile text eol=lf

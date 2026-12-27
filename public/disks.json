@@ -3,12 +3,12 @@
     {
       "name": "Alpine Linux (~123 MB)",
       "local": "/alpine.disk",
-      "global": "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUDYevQq2vDJUqzwgcMLhS1KIRZ2saoQbn3e95",
+      "global": "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUJbZPhTLGfmMgWAQVXOxu4dCyswKqBbi7lPSL",
       "init": "/bin/sh"
     },
     {
       "name": "Busybox (~80 MB)",
-      "global": "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUSFnid9gDfsYQ8i9S1XIJcuwoN7EdR6ChGLKO",
+      "global": "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUBPwtZWnsAUMVPZ6avI0S9niFHh8QNdXEzypq",
       "local": "/busybox.disk",
       "init": "/bin/sh"
     }

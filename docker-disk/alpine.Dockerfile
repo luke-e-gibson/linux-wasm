@@ -1,2 +1,2 @@
 FROM alpine:latest
-RUN apk add --no-cache fastfetch lua micro
+RUN apk add --no-cache fastfetch lua nano

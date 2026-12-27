@@ -248,7 +248,16 @@ export class RuntimeEngine {
 
   constructor(options: RuntimeEngineOptions) {
     this.options = options;
-    this.disk = options.disk;
+    // DiskImage loaded by loadDiskImage() has methods (readFile/resolve) and
+    // cannot be structured-cloned into a Worker. Workers only need the plain
+    // index data, so keep an index-only copy.
+    this.disk = {
+      type: "disk",
+      format: 1,
+      source: options.disk.source,
+      chunkSize: options.disk.chunkSize,
+      entries: options.disk.entries,
+    };
     this.hooks = options.hooks;
     this.status = options.status;
     this.processTable = new ProcessTableWriter(options.processTableBuffer);

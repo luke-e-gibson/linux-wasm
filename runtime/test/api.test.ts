@@ -200,6 +200,19 @@ test("loadDiskImage fetches the index only, resolves symlinks and lazily range-f
   assert.equal(calls.length, rangeCallsBeforeRead + 1);
 });
 
+test("DiskImage can be reduced to a structured-cloneable index for workers", async () => {
+  const { image } = await loadTestDisk();
+  assert.equal(typeof (image as any).readFile, "function");
+  const plain = {
+    type: "disk",
+    format: 1,
+    source: image.source,
+    chunkSize: image.chunkSize,
+    entries: image.entries,
+  };
+  assert.doesNotThrow(() => structuredClone(plain));
+});
+
 test("loadDiskImage supports servers that ignore Range and reports typed failures", async () => {
   const created = makeDiskBytes();
   const { fetcher } = fakeFetchForDisk(created.bytes, { ignoreRange: true });

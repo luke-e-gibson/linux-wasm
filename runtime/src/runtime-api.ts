@@ -543,6 +543,9 @@ export class Runtime {
       if (init.exited) engine.killProcess(init.pid, init.code ?? 137);
     } catch (error) {
       if (init.exited) return;
+      if (!(error instanceof ProcessLoadError)) {
+        console.error("Failed to start init process", error);
+      }
       const code = error instanceof ProcessLoadError ? error.exitCode : 126;
       this.completeProcessExit(init, code);
       return;
@@ -566,6 +569,9 @@ export class Runtime {
       if (proc.exited) engine.killProcess(proc.pid, proc.code ?? 137);
     } catch (error) {
       if (proc.exited) return;
+      if (!(error instanceof ProcessLoadError)) {
+        console.error("Failed to start process", error);
+      }
       const code = error instanceof ProcessLoadError ? error.exitCode : 126;
       this.completeProcessExit(proc, code);
     }

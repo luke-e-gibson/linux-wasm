@@ -3,7 +3,7 @@
   "build": [
     {
       "type": "cmd",
-      "cmd": "node ${ROOT}/runtime/scripts/build.mjs",
+      "cmd": "node ${ROOT}/runtime/scripts/build.mjs ${ROOT}/runtime/src ${ROOT}/runtime/package.json ${ROOT}/runtime/tsconfig.json ${ROOT}/runtime/tsconfig.build.json",
       "artifacts": [
         { "file": "${ROOT}/runtime/dist" }
       ]

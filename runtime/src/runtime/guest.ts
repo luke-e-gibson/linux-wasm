@@ -1,5 +1,9 @@
 // The runtime: guest memory, Remill intrinsics, syscalls and the dispatcher.
 import { VirtualFilesystem, isLazyFile, normalizePath, type FilesystemNode } from './filesystem.ts';
+import { decodeFilesystemSnapshot, encodeFilesystemSnapshot } from '../filesystem-snapshot.ts';
+import {
+  diffFilesystemSummaries, summarizeFilesystem, type FsMutation,
+} from './fs-events.ts';
 import { loadElf, planLoad, DYNAMIC_BASE, type LoadPlan } from './linux.ts';
 import { loadDynamicProgram } from './dynamic-loader.ts';
 import {
@@ -180,6 +184,7 @@ type ProcessHooks = {
   vforkSignal?: SharedArrayBuffer | null;
   onExec?: (application: string, info?: ProcessHookInfo) => void;
   onProcessChange?: (info: ProcessHookInfo) => void;
+  onFilesystemEvents?: (events: FsMutation[]) => void;
 };
 
 function applicationName(imageId: string, argv?: string[]) {
@@ -459,6 +464,11 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   };
 
   const ttyDecoder = new TextDecoder();
+  const stdoutDecoder = new TextDecoder();
+  const writeStdout = (bytes: Uint8Array) => {
+    const text = stdoutDecoder.decode(bytes, { stream: true });
+    if (text) out(text);
+  };
   const ttyEcho = (text: string) => {
     if (text) out(text);
   };
@@ -1120,26 +1130,12 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   };
 
   function filesystemSnapshotBytes() {
-    const nodes = [...filesystem.nodes].map(([path, node]) => {
-      const entry = node as any;
-      return [
-        path, {
-          ...entry,
-          data: entry.lazyURL || entry.disk ? null : entry.data ? Array.from(entry.data) : null,
-          loaded: entry.lazyURL || entry.disk ? false : entry.loaded,
-        },
-      ];
-    });
-    return new TextEncoder().encode(JSON.stringify({ nextInode: filesystem.nextInode, nodes }));
+    return encodeFilesystemSnapshot(filesystem.snapshot());
   }
 
   function restoreFilesystemSnapshot(bytes) {
-    const snapshot = JSON.parse(new TextDecoder().decode(Uint8Array.from(bytes)));
-    const nodes = new Map<string, FilesystemNode>();
-    for (const [path, node] of snapshot.nodes as Array<[string, any]>) {
-      nodes.set(path, { ...node, data: node.data === null ? null : Uint8Array.from(node.data) });
-    }
-    filesystem.restore({ nextInode: snapshot.nextInode, nodes });
+    const snapshot = decodeFilesystemSnapshot(bytes);
+    filesystem.restore(snapshot);
     for (const description of current.fds.values()) {
       if (description.kind === 'node' && filesystem.nodes.has(description.path)) {
         const node = filesystem.nodes.get(description.path);
@@ -1151,6 +1147,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   function withSharedFilesystem(operation) {
     while (Atomics.compareExchange(filesystemControl, 0, 0, 1) !== 0)
       Atomics.wait(filesystemControl, 0, 1);
+    let result;
+    let mutations: FsMutation[] | null = null;
     try {
       let length = Atomics.load(filesystemControl, 1);
       if (length) restoreFilesystemSnapshot(filesystemBytes.subarray(0, length));
@@ -1161,7 +1159,13 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         Atomics.store(filesystemControl, 1, previous.length);
         length = previous.length;
       }
-      const result = operation();
+      const before = processHooks.onFilesystemEvents
+        ? summarizeFilesystem(filesystem) : null;
+      result = operation();
+      if (before) {
+        const after = summarizeFilesystem(filesystem);
+        mutations = diffFilesystemSummaries(before, after);
+      }
       const updated = filesystemSnapshotBytes();
       if (updated.length > filesystemBytes.length) {
         restoreFilesystemSnapshot(filesystemBytes.subarray(0, length));
@@ -1169,11 +1173,14 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       }
       filesystemBytes.set(updated);
       Atomics.store(filesystemControl, 1, updated.length);
-      return result;
     } finally {
       Atomics.store(filesystemControl, 0, 0);
       Atomics.notify(filesystemControl, 0);
     }
+    if (mutations && mutations.length > 0) {
+      processHooks.onFilesystemEvents?.(mutations);
+    }
+    return result;
   }
 
   function syscall(instructionPc) {
@@ -1489,7 +1496,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const length = Number(c > 0x100000n ? 0x100000n : c);
       const bytes = readBytes(b, length);
       if (description.kind === 'stdout' || description.kind === 'stderr') {
-        out(new TextDecoder().decode(bytes));
+        writeStdout(bytes);
         return BigInt(length);
       }
       if (description.kind === 'pipe-write') {
@@ -1524,7 +1531,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         at += part.length;
       }
       if (description.kind === 'stdout' || description.kind === 'stderr') {
-        out(new TextDecoder().decode(bytes));
+        writeStdout(bytes);
         return BigInt(bytes.length);
       }
       if (description.kind === 'pipe-write') {
@@ -1590,7 +1597,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
 
       let result;
       if (outDescription.kind === 'stdout' || outDescription.kind === 'stderr') {
-        out(new TextDecoder().decode(bytes));
+        writeStdout(bytes);
         result = { length: bytes.length };
       } else if (outDescription.kind === 'pipe-write') {
         result = writePipe(outDescription, bytes);

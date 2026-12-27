@@ -1,11 +1,10 @@
 import "@xterm/xterm/css/xterm.css";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { runImage } from "./runtime/runner.ts";
-import { fetchDiskIndex } from "./runtime/disk.ts";
-import type { TranspileSnapshot, TranspileStats } from "./runtime/status.ts";
-import { clearFunctionCache } from "./cache/function-cache.ts";
-import { clearPrecompiledCache } from "./cache/precompiled-cache.ts";
+import { Runtime, loadDiskImage } from "linux-wasm";
+import type { TranspileSnapshot, TranspileStats } from "linux-wasm";
+import { clearFunctionCache } from "../runtime/src/cache/function-cache.ts";
+import { clearPrecompiledCache } from "../runtime/src/cache/precompiled-cache.ts";
 
 async function start() {
   const term = new Terminal({
@@ -115,44 +114,40 @@ async function start() {
     startVmButton.disabled = true;
     diskSelect.disabled = true;
 
-    // Fetch the .disk index first (it sits at the front of the file); the
-    // executable's chunks and precache are range-fetched from the same file.
+    // Load the .disk index (it sits at the front of the file); the runtime
+    // range-fetches executable chunks and precompiled bundles on demand.
     const diskUrl = diskUrlFor(selectedDisk);
-    const disk = await fetchDiskIndex(diskUrl);
-    fitAddon.fit();
+    const onWindowResize = () => fitAddon.fit();
+    window.addEventListener("resize", onWindowResize);
+    try {
+      const disk = await loadDiskImage(diskUrl);
+      fitAddon.fit();
 
-    // Boot bin/sh from the disk in an interactive shell, and connect the
-    // terminal to it. Send every key, including control characters and tab,
-    // straight through to the guest so BusyBox line editing and shell
-    // completion work.
-    const status = await runImage(
-      disk,
-      selectedDisk.init || "/bin/sh",
-      (t) => term.write(t),
-      ["sh", "-i"],
-      (writeInput, setSize) => {
-        const sendSize = () => setSize(term.cols, term.rows);
-        sendSize();
-        const dataSubscription = term.onData((data) => writeInput(data));
-        const resizeSubscription = term.onResize(({ cols, rows }) => {
-          setSize(cols, rows);
-        });
-        const onWindowResize = () => fitAddon.fit();
-        window.addEventListener("resize", onWindowResize);
-        return {
-          dispose() {
-            dataSubscription.dispose();
-            resizeSubscription.dispose();
-            window.removeEventListener("resize", onWindowResize);
-          },
-        };
-      },
-      {
-       
-      },
-      renderStatus,
-    );
-    console.log("exit", status);
+      const runtime = new Runtime(disk, { precompile: true, onStatus: renderStatus });
+      await runtime.initialize();
+
+      // Boot /bin/sh from the disk in an interactive shell, and connect the
+      // terminal to it. Send every key, including control characters and tab,
+      // straight through to the guest so BusyBox line editing and shell
+      // completion work.
+      const session = runtime.linkTerminal(term);
+      const executable = selectedDisk.init || "/bin/sh";
+      const argv0 = executable.split("/").filter(Boolean).pop() || "sh";
+      const args = argv0 === "sh" ? ["-i"] : [];
+      const process = session.run(executable, args, { argv0 });
+      process.onExit((code) => console.log("process exit", code));
+
+      const status = await runtime.start();
+      console.log("exit", status);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      term.write(`\r\nFailed to start runtime: ${message}\r\n`);
+      console.error(error);
+      startVmButton.disabled = false;
+      diskSelect.disabled = false;
+    } finally {
+      window.removeEventListener("resize", onWindowResize);
+    }
   })
 }
 

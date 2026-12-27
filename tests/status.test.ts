@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { TranspileStatus } from '../src/runtime/status.ts';
+import { TranspileStatus } from '../runtime/src/runtime/status.ts';
 
 test('reports an executing phase with the active application name', () => {
   const status = new TranspileStatus();

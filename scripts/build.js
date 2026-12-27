@@ -29,7 +29,7 @@ if (!process.argv.includes('--copy-only')) {
 }
 
 const files = {
-  'src/wasm': [
+  'runtime/src/wasm': [
     join(lifter, 'dist', 'web', 'remill-lift-22.js'),
     join(lifter, 'dist', 'web', 'remill-lift-22.wasm'),
     join(irc, 'out', 'irc.js'),

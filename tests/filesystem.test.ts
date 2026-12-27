@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { normalizePath, VirtualFilesystem } from '../src/runtime/filesystem.ts';
-import { resolveDiskPath, type DiskIndex } from '../src/runtime/disk.ts';
+import { normalizePath, VirtualFilesystem } from '../runtime/src/runtime/filesystem.ts';
+import { resolveDiskPath, type DiskIndex } from '../runtime/src/runtime/disk.ts';
 
 test('normalizes relative paths against the working directory', () => {
   assert.equal(normalizePath('../bin/./ls', '/usr/local'), '/usr/bin/ls');

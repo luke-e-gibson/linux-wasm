@@ -1,0 +1,15 @@
+{
+  "package": "linux-wasm",
+  "build": [
+    {
+      "type": "cmd",
+      "cmd": "node ${ROOT}/runtime/scripts/build.mjs",
+      "artifacts": [
+        { "file": "${ROOT}/runtime/dist" }
+      ]
+    }
+  ],
+  "artifacts": [
+    { "file": "${ROOT}/runtime/dist" }
+  ]
+}

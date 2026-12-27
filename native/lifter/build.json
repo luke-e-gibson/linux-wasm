@@ -19,12 +19,12 @@
         {
             "type": "copy",
             "src": "dist/web/remill-lift-22.js",
-            "dest": "${ROOT}/src/wasm/remill-lift-22.js"
+            "dest": "${ROOT}/runtime/src/wasm/remill-lift-22.js"
         },
         {
             "type": "copy",
             "src": "dist/web/remill-lift-22.wasm",
-            "dest": "${ROOT}/src/wasm/remill-lift-22.wasm"
+            "dest": "${ROOT}/runtime/src/wasm/remill-lift-22.wasm"
         },
         {
             "type": "copy",
@@ -38,8 +38,8 @@
         { "file": "dist/web/remill-lift-22.js" },
         { "file": "dist/web/remill-lift-22.wasm" },
         { "file": "dist/share/remill/22/semantics/amd64.bc" },
-        { "file": "src/wasm/remill-lift-22.js" },
-        { "file": "src/wasm/remill-lift-22.wasm" },
+        { "file": "runtime/src/wasm/remill-lift-22.js" },
+        { "file": "runtime/src/wasm/remill-lift-22.wasm" },
         { "file": "public/remill/amd64.bc" }
     ]
 }

@@ -17,6 +17,9 @@ importers:
       '@xterm/xterm':
         specifier: ^6.0.0
         version: 6.0.0
+      linux-wasm:
+        specifier: workspace:*
+        version: link:runtime
     devDependencies:
       typescript:
         specifier: ~7.1.2
@@ -27,6 +30,16 @@ importers:
       vite:
         specifier: ^8.4.5
         version: 8.4.5
+
+  runtime:
+    dependencies:
+      '@xterm/xterm':
+        specifier: ^6.0.0
+        version: 6.0.0
+    devDependencies:
+      typescript:
+        specifier: ~7.1.2
+        version: 7.1.2
 
 packages:
 

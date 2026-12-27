@@ -1,14 +1,15 @@
 {
-  "name": "linux-wasm",
+  "name": "linux-wasm-app",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "node scripts/build-native.mjs linux-wasm && vite",
+    "build": "node scripts/build-native.mjs linux-wasm && tsc --noEmit && vite build",
+    "build:runtime": "node scripts/build-native.mjs linux-wasm",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test tests/filesystem.test.ts tests/function-cache.test.ts tests/linux.test.ts tests/precompile-functions.test.ts tests/precompiled-cache.test.ts tests/procfs.test.ts tests/status.test.ts",
+    "test": "node --experimental-strip-types --test tests/filesystem.test.ts tests/function-cache.test.ts tests/linux.test.ts tests/precompile-functions.test.ts tests/precompiled-cache.test.ts tests/procfs.test.ts tests/status.test.ts runtime/test/api.test.ts",
     "build:assets": "node scripts/build.js",
     "build:assets-copy": "node scripts/build.js --copy-only",
     "build:native": "node scripts/build-native.mjs",
@@ -30,6 +31,7 @@
   "dependencies": {
     "@bjorn3/browser_wasi_shim": "^0.4.2",
     "@xterm/addon-fit": "^0.11.0",
-    "@xterm/xterm": "^6.0.0"
+    "@xterm/xterm": "^6.0.0",
+    "linux-wasm": "workspace:*"
   }
 }

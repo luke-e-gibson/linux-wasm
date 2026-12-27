@@ -11,8 +11,11 @@
     "noEmit": true,
     "skipLibCheck": true,
     "strict": false,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "paths": {
+      "linux-wasm": ["./runtime/src/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "vite.config.ts"],
-  "exclude": ["tests/**/*.ts"]
+  "exclude": ["tests/**/*.ts", "runtime/test/**/*.ts"]
 }

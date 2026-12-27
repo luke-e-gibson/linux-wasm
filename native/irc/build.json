@@ -11,12 +11,12 @@
         {
             "type": "copy",
             "src": "out/irc.js",
-            "dest": "${ROOT}/src/wasm/irc.js"
+            "dest": "${ROOT}/runtime/src/wasm/irc.js"
         },
         {
             "type": "copy",
             "src": "out/irc.wasm",
-            "dest": "${ROOT}/src/wasm/irc.wasm"
+            "dest": "${ROOT}/runtime/src/wasm/irc.wasm"
         },
         {
             "type": "copy",
@@ -28,8 +28,8 @@
         { "file": "out/irc.js" },
         { "file": "out/irc.wasm" },
         { "file": "out/builtins.a" },
-        { "file": "src/wasm/irc.js" },
-        { "file": "src/wasm/irc.wasm" },
+        { "file": "runtime/src/wasm/irc.js" },
+        { "file": "runtime/src/wasm/irc.wasm" },
         { "file": "public/remill/builtins.a" }
     ]
 }

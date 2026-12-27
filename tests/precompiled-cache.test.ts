@@ -7,8 +7,8 @@ import {
   precompiledFunction,
   rebasePrecompiledModule,
   verifyPrecompiledBundle,
-} from '../src/cache/precompiled-cache.ts';
-import { TOOLCHAIN_VERSION } from '../src/cache/function-cache.ts';
+} from '../runtime/src/cache/precompiled-cache.ts';
+import { TOOLCHAIN_VERSION } from '../runtime/src/cache/function-cache.ts';
 
 const wasm = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]);
 const binaryHash = 'a'.repeat(64);

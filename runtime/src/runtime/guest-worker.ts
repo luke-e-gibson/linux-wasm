@@ -75,6 +75,8 @@ self.onmessage = ({ data }) => {
             self.postMessage({ type: 'executing', application, info }),
           onProcessChange: (info) =>
             self.postMessage({ type: 'process-info', info }),
+          onFilesystemEvents: (events) =>
+            self.postMessage({ type: 'fs-events', events }),
         }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });
   } catch (e) {

@@ -10,7 +10,7 @@ A precompiled demo is available here: [Demo](https://wlinux.lukegibson.dev), thi
 ## Syscalls
 
 The runtime implements **73 x86-64 Linux syscall numbers** in
-`src/runtime/guest.ts` (some are minimal stubs or only support the flags
+`runtime/src/runtime/guest.ts` (some are minimal stubs or only support the flags
 needed by BusyBox). Implemented calls:
 
 - **Process, identity, and memory:** `mmap(9)`, `mprotect(10)`, `munmap(11)`,
@@ -80,9 +80,14 @@ pnpm install
 
 ## Front-end development
 
+The browser runtime is an independent package in `runtime/` (`linux-wasm`),
+built through the repository's `build-native.mjs` package automation (see
+`runtime/build.json`; `pnpm build:runtime`). The demo app in `src/` imports it
+through the pnpm workspace link.
+
 Generate the browser runtime assets with Docker before the first development
 build. The generated JavaScript and WebAssembly bundles are copied into
-`src/wasm/` and are not committed:
+`runtime/src/wasm/` and are not committed:
 
 ```powershell
 pnpm build:assets
@@ -96,7 +101,8 @@ pnpm build
 pnpm preview
 ```
 
-The build type-checks TypeScript before writing the production output to `dist/`.
+`pnpm dev` and `pnpm build` build the `linux-wasm` runtime package first. The
+build type-checks TypeScript before writing the production output to `dist/`.
 
 ## Rebuild native and WebAssembly assets
 
@@ -104,11 +110,13 @@ The native packages live under `native/`: `lifter/` (package `remill`)
 compiles Remill to WebAssembly, `irc/` (package `irc`, depending on `remill`)
 builds the LLVM IR to wasm compiler, and `runtime/` (package `runtime`) compiles
 the guest runtime object. Each folder has its own `build.json`; the generated
-JavaScript/WebAssembly bundles are copied into `src/wasm/` and `public/remill/`.
-The application code is organized under `src/compiler/` (lifting and
-compilation), `src/runtime/` (guest runtime, filesystem, ELF loader, and worker
-runner), and `src/cache/` (IndexedDB caches). This is a long, network-dependent
-build:
+JavaScript/WebAssembly bundles are copied into `runtime/src/wasm/` and
+`public/remill/`. The runtime package (folder `runtime/`, package name
+`linux-wasm`) is organized under `runtime/src/compiler/` (lifting and
+compilation), `runtime/src/runtime/` (guest runtime, filesystem, ELF loader,
+and worker runner), and `runtime/src/cache/` (IndexedDB caches). Its public API
+is in `runtime/src/index.ts` and documented in `docs/runtime-api.md`. This is a
+long, network-dependent build:
 
 ```powershell
 $env:JOBS = "8"
@@ -138,9 +146,9 @@ pnpm build:assets-copy
 
 ## Native package build automation
 
-Native packages described by a `build.json` anywhere in the project (for
-example `native/irc/build.json` or `docker-disk/build.json`) can be
-built with the interactive CLI, which recursively scans the project root for
+Packages described by a `build.json` anywhere in the project (for example
+`runtime/build.json`, `native/irc/build.json`, or `docker-disk/build.json`)
+can be built with the interactive CLI, which recursively scans the project root for
 packages. It shows a progress bar with the package and step currently running
 and writes a `build.lock` file next to each package's `build.json` after each
 successful build.

@@ -26,14 +26,14 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
-import { loadElf } from '../src/runtime/linux.ts';
-import { symbols, translate } from '../src/runtime/runner.ts';
-import { setAssetLoader } from '../src/compiler/wasm.ts';
-import { TOOLCHAIN_VERSION } from '../src/cache/function-cache.ts';
+import { loadElf } from '../runtime/src/runtime/linux.ts';
+import { symbols, translate } from '../runtime/src/runtime/runner.ts';
+import { setAssetLoader } from '../runtime/src/compiler/wasm.ts';
+import { TOOLCHAIN_VERSION } from '../runtime/src/cache/function-cache.ts';
 import {
   discoverFunctions,
   inExecutableSegment,
-} from '../src/compiler/precompile-functions.ts';
+} from '../runtime/src/compiler/precompile-functions.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MAGIC = new Uint8Array([76, 87, 80, 67, 65, 67, 72, 69]);

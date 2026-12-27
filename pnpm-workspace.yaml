@@ -1,0 +1,6 @@
+packages:
+  - "."
+  - "runtime"
+
+allowBuilds:
+  msgpackr-extract: false

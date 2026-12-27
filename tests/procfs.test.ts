@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ProcessTableReader, ProcessTableWriter, PROCESS_TABLE_CAPACITY } from '../src/runtime/process-table.ts';
-import { ProcFilesystem } from '../src/runtime/procfs.ts';
+import { ProcessTableReader, ProcessTableWriter, PROCESS_TABLE_CAPACITY } from '../runtime/src/runtime/process-table.ts';
+import { ProcFilesystem } from '../runtime/src/runtime/procfs.ts';
 
 const decoder = new TextDecoder();
 

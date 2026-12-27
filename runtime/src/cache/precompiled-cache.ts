@@ -345,9 +345,9 @@ export async function loadPrecompiledBundle(spec: any, binaryHash: string,
   }
   const cacheKey = ranged ? `${spec.url}@${spec.offset}+${spec.length}` : spec.url;
 
-  let storage = services.storage;
+  let storage = services.cache === false ? null : services.storage;
   try {
-    if (!storage) {
+    if (services.cache !== false && !storage) {
       try {
         const database = await openDatabase();
         storage = {

@@ -69,6 +69,7 @@ export type FilesystemNode = DirectoryNode | FileNode | DeviceNode | SymlinkNode
 export type FilesystemSnapshot = {
   nextInode: number;
   nodes: Map<string, FilesystemNode>;
+  mountPoints?: Set<string>;
 };
 
 type DiskFileEntry = {
@@ -125,8 +126,13 @@ export function normalizePath(path: string, cwd = '/') {
 export class VirtualFilesystem {
   nodes = new Map<string, FilesystemNode>();
   nextInode = 1;
+  mountPoints = new Set<string>();
 
-  constructor(diskManifest: unknown = null) {
+  constructor(diskManifest: unknown = null, options: { empty?: boolean } = {}) {
+    if (options.empty) {
+      this.addDirectory('/');
+      return;
+    }
     this.addDirectory('/');
     for (const path of DIRECTORIES) this.addDirectory(path);
     this.addFile('/etc/passwd', 'root:x:0:0:root:/root:/bin/sh\n');
@@ -222,12 +228,30 @@ export class VirtualFilesystem {
   }
 
   snapshot(): FilesystemSnapshot {
-    return { nextInode: this.nextInode, nodes: new Map(this.nodes) };
+    return {
+      nextInode: this.nextInode,
+      nodes: new Map(this.nodes),
+      mountPoints: new Set(this.mountPoints),
+    };
   }
 
   restore(snapshot: FilesystemSnapshot) {
     this.nextInode = snapshot.nextInode;
     this.nodes = new Map(snapshot.nodes);
+    this.mountPoints = new Set(snapshot.mountPoints ?? []);
+  }
+
+  /** Return the deepest mount point containing `path`, if any. */
+  mountOf(path: string): string | null {
+    const normalized = normalizePath(path);
+    let found: string | null = null;
+    for (const mountPoint of this.mountPoints) {
+      if (normalized === mountPoint ||
+          (mountPoint !== "/" && normalized.startsWith(`${mountPoint}/`))) {
+        if (!found || mountPoint.length > found.length) found = mountPoint;
+      }
+    }
+    return found;
   }
 
   addDirectory(path: string, mode = 0o755) {
@@ -376,6 +400,7 @@ export class VirtualFilesystem {
     const source = this.resolve(oldPath, cwd, null, false);
     const destination = normalizePath(newPath, cwd);
     if (source === null) return -2;
+    if (this.mountOf(source) !== this.mountOf(destination)) return -18; // -EXDEV
     const parent = destination.slice(0, destination.lastIndexOf('/')) || '/';
     const parentNode = this.nodes.get(parent);
     if (!parentNode) return -2;

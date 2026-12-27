@@ -19,10 +19,12 @@
     "precache:all": "node --experimental-strip-types scripts/bake-precache.mjs",
     "build-remill": "node scripts/build-native.mjs remill",
     "unpack:oci": "node scripts/unpack-oci.mjs docker-disk",
-    "build:disk": "node scripts/build-disk.mjs"
+    "build:disk": "node scripts/build-disk.mjs",
+    "upload:disks": "node scripts/upload-disks.mjs"
   },
   "devDependencies": {
     "typescript": "~7.1.2",
+    "uploadthing": "^7.7.4",
     "vite": "^8.4.5"
   },
   "dependencies": {

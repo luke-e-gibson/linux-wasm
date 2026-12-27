@@ -155,18 +155,18 @@ A build step can also be a `"type": "sub-build"` group with a `"sub-package"`
 name and its own nested `"build"` array (and optional `"artifacts"` and
 `"condition"`). Nested steps run in order with `PACKAGE` set to the sub-package
 name, and `${SUB_PACKAGE}`, `${PARENT_PACKAGE}`, and `${PACKAGE}` are available
-for interpolation. The Docker image package uses two sub-builds to build both
-the Alpine and Debian disk images; the Debian image is written to the active
-`public/disk.disk` artifact.
+for interpolation. The Docker image package uses sub-builds to build the Alpine
+and BusyBox disk images, each step declaring the artifact it produces.
 
-A package is skipped only when:
-
-- every declared artifact exists, and
-- `build.lock` matches the hashes of `build.json`, the `Dockerfile`, other
-  package files, any `${ROOT}`-referenced scripts, and dependency snapshots.
-
-If a file changes, the lock is missing, artifacts are missing, or build options
-such as `--precache` change, the package is rebuilt:
+Every step (a `cmd`, `copy`, `Dockerfile`, or `sub-build` group) can declare
+`"artifacts"`. The build tool records a separate input hash for each step in
+`build.lock` and hashes only the files that step references (for example its
+Dockerfile, the scripts in its command, or its copy source). A step runs only
+when one of its artifacts is missing, its own inputs or definition changed, or
+an earlier step in the same sub-build needs to run. Sibling sub-builds are
+independent, so editing the BusyBox Dockerfile does not rebuild the Alpine disk.
+Package-level `"artifacts"` are still supported and require every step to run
+when one is missing.
 
 ```powershell
 pnpm build:native lua
@@ -174,6 +174,9 @@ pnpm build:native lua --precache
 pnpm build:native --list
 pnpm build:native all --force
 ```
+
+The lock is updated after each successful step, so progress from completed steps
+is kept even if a later step fails.
 
 Remove artifacts and `build.lock` files with the clean command:
 
@@ -211,6 +214,25 @@ or the `PRECACHE_JOBS` / `JOBS` environment variable:
 ```powershell
 pnpm precompile public/busybox.elf -o public -j 16
 ```
+
+## Upload disks to UploadThing
+
+Upload every `.disk` image in `public/` to UploadThing and record the remote
+URLs in `public/disks.json`:
+
+```powershell
+pnpm upload:disks
+# or a custom glob / directory
+node scripts/upload-disks.mjs "public/*.disk"
+node scripts/upload-disks.mjs "public/**/*.disk" --dry-run
+```
+
+The script reads `UPLOADTHING_TOKEN` from the environment or `.env`. Each
+uploaded file updates its matching `disks.json` entry with a `global` URL while
+keeping `local` (entries using the legacy `url` field are migrated), and new
+`.disk` files are added automatically. The app serves `local` on localhost and
+`global` in deployed builds. The upload step also runs automatically at the end
+of the `docker-image` package build (`docker-disk/build.json`).
 
 ## Precache a .disk image
 

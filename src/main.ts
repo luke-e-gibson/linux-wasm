@@ -84,14 +84,30 @@ async function start() {
   term.loadAddon(fitAddon);
   fitAddon.fit();
 
-  const disks: { name: string; url: string; init: string }[] = await fetch("/disks.json").then((res) => res.json()).then((data) => data.disks);
+  type DiskEntry = { name: string; local?: string; global?: string; url?: string; init: string };
+  const disks: DiskEntry[] = await fetch("/disks.json").then((res) => res.json()).then((data) => data.disks);
+  const isLocalhost = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(window.location.hostname);
+  const diskUrlFor = (disk: DiskEntry) => {
+    const local = disk.local ?? disk.url ?? "";
+    const global = disk.global;
+    // Local development serves disks from public/; deployed builds use the
+    // UploadThing URL written by scripts/upload-disks.mjs (falling back to
+    // the local file if no remote copy exists).
+    return isLocalhost || !global ? local : global;
+  };
   const diskSelect = document.getElementById("disk-select") as HTMLSelectElement;
-  diskSelect.innerHTML = `<option value="" disabled selected>Select Disk</option>` + disks.map((disk) => `<option value="${disk.url}">${disk.name}</option>`).join("");
+  diskSelect.innerHTML = `<option value="" disabled selected>Select Disk</option>` + disks.map((disk, index) => `<option value="${index}">${disk.name}</option>`).join("");
 
   const startVmButton = document.getElementById("start-vm") as HTMLButtonElement;
   startVmButton.addEventListener("click", async () => {
     if(diskSelect.value === "") {
       term.write("\r\nPlease select a disk to boot.\r\n");
+      startVmButton.disabled = false;
+      return;
+    }
+    const selectedDisk = disks[Number(diskSelect.value)];
+    if (!selectedDisk) {
+      term.write("\r\nUnknown disk selected.\r\n");
       startVmButton.disabled = false;
       return;
     }
@@ -101,8 +117,7 @@ async function start() {
 
     // Fetch the .disk index first (it sits at the front of the file); the
     // executable's chunks and precache are range-fetched from the same file.
-    const isLocalhost = window.location.hostname === "localhost";
-    const diskUrl = isLocalhost ? diskSelect.value : "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUzcHSuQCwuERd8pP4L5kW3hlgHarfBbJcIUxV";
+    const diskUrl = diskUrlFor(selectedDisk);
     const disk = await fetchDiskIndex(diskUrl);
 
     // Boot bin/sh from the disk in an interactive shell, and connect the
@@ -111,7 +126,7 @@ async function start() {
     // completion work.
     const status = await runImage(
       disk,
-      disks.find((d) => d.url === diskUrl)?.init || "/bin/sh",
+      selectedDisk.init || "/bin/sh",
       (t) => term.write(t),
       ["sh", "-i"],
       (writeInput) => {

@@ -10,19 +10,32 @@
             "build": [
                 {
                     "type": "cmd",
-                    "cmd": "docker buildx build -f alpine.Dockerfile --output type=oci,dest=out/alpine/image.tar ."
+                    "cmd": "docker buildx build -f alpine.Dockerfile --output type=oci,dest=out/alpine/image.tar .",
+                    "artifacts": [
+                        { "file": "out/alpine/image.tar" }
+                    ]
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/alpine/image.tar --force"
+                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/alpine/image.tar --force",
+                    "artifacts": [
+                        { "file": "out/alpine/image" }
+                    ]
                 },
                 {
                     "type": "cmd",
-                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/alpine/image"
+                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/alpine/image",
+                    "artifacts": [
+                        { "file": "out/alpine/precache" },
+                        { "file": "out/alpine/precache/precache.json" }
+                    ]
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/alpine/image --precache-dir ${ROOT}/docker-disk/out/alpine/precache --output ${ROOT}/public/alpine.disk"
+                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/alpine/image --precache-dir ${ROOT}/docker-disk/out/alpine/precache --output ${ROOT}/public/alpine.disk",
+                    "artifacts": [
+                        { "file": "public/alpine.disk" }
+                    ]
                 }
             ]
         },
@@ -32,58 +45,42 @@
             "build": [
                 {
                     "type": "cmd",
-                    "cmd": "docker buildx build -f busybox.Dockerfile --output type=oci,dest=out/busybox/image.tar ."
+                    "cmd": "docker buildx build -f busybox.Dockerfile --output type=oci,dest=out/busybox/image.tar .",
+                    "artifacts": [
+                        { "file": "out/busybox/image.tar" }
+                    ]
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/busybox/image.tar --force"
+                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/busybox/image.tar --force",
+                    "artifacts": [
+                        { "file": "out/busybox/image" }
+                    ]
                 },
                 {
                     "type": "cmd",
-                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/busybox/image"
+                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/busybox/image",
+                    "artifacts": [
+                        { "file": "out/busybox/precache" },
+                        { "file": "out/busybox/precache/precache.json" }
+                    ]
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/busybox/image --precache-dir ${ROOT}/docker-disk/out/busybox/precache --output ${ROOT}/public/busybox.disk"
-                },
-                {
-                    "type": "copy",
-                    "src": "${ROOT}/public/busybox.disk",
-                    "dest": "${ROOT}/public/busybox.disk"
+                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/busybox/image --precache-dir ${ROOT}/docker-disk/out/busybox/precache --output ${ROOT}/public/busybox.disk",
+                    "artifacts": [
+                        { "file": "public/busybox.disk" }
+                    ]
                 }
+            ]
+        },
+        {
+            "type": "cmd",
+            "cmd": "node ${ROOT}/scripts/upload-disks.mjs --dir ${ROOT}/public",
+            "artifacts": [
+                { "file": "public/disks.json" }
             ]
         }
     ],
-    "artifacts": [
-        {
-            "file": "out/alpine/image.tar"
-        },
-        {
-            "file": "out/alpine/image"
-        },
-        {
-            "file": "out/alpine/precache"
-        },
-        {
-            "file": "out/alpine/precache/precache.json"
-        },
-        {
-            "file": "public/alpine.disk"
-        },
-        {
-            "file": "out/busybox/image.tar"
-        },
-        {
-            "file": "out/busybox/image"
-        },
-        {
-            "file": "out/busybox/precache"
-        },
-        {
-            "file": "out/busybox/precache/precache.json"
-        },
-        {
-            "file": "public/busybox.disk"
-        }
-    ]
+    "artifacts": []
 }

@@ -44,12 +44,15 @@ const HELP = `Usage:
   node scripts/build-native.mjs clean [packages...] [options]
 
 Builds native packages described by a build.json anywhere under the project
-root (for example native/<package>/build.json or docker-disk/build.json). A package is
-skipped only when every artifact is present and build.lock matches the package
-inputs (build.json, Dockerfile, and other package files). Rebuilds are forced
-when inputs change, artifacts are missing, or --force is passed. A package can
-declare "dependsOn": ["package", ...]; dependencies are built first and their
-input changes invalidate the dependent package too.
+root (for example native/<package>/build.json or docker-disk/build.json).
+Every step, including steps nested inside a sub-build, can declare its own
+"artifacts" list. build.lock records each step's input hash separately, so a
+step is skipped when its artifacts exist and its inputs, upstream steps, and
+options are unchanged. Missing artifacts, changed inputs, --force, or a
+rewritten build.json rebuild only the affected steps and their downstream steps;
+unrelated sibling sub-builds are left alone. A package can declare
+"dependsOn": ["package", ...]; dependencies are built first and their input
+changes invalidate the dependent package too.
 
 Options:
   -f, --force        Rebuild even when artifacts and build.lock are current
@@ -250,6 +253,7 @@ function loadPackage(root, dir) {
       if (typeof step.type !== 'string') {
         throw new CliError(`${configPath}: ${at}.type is required`);
       }
+      const artifactFiles = artifactFilesOf(step.artifacts, `${at}.artifacts`);
       if (step.type === 'sub-build') {
         const subPackage = step['sub-package'] ?? step.subPackage;
         if (typeof subPackage !== 'string' || !subPackage.trim()) {
@@ -262,7 +266,7 @@ function loadPackage(root, dir) {
           ...step,
           subPackage: subPackage.trim(),
           steps: normalizeSteps(step.build, `${at}.build`),
-          artifactFiles: artifactFilesOf(step.artifacts, `${at}.artifacts`),
+          artifactFiles,
           index,
         };
       }
@@ -285,7 +289,7 @@ function loadPackage(root, dir) {
       if (step.type !== 'Dockerfile' && step.type !== 'copy' && step.type !== 'cmd') {
         throw new CliError(`${configPath}: ${at} has unsupported type "${step.type}"`);
       }
-      return { ...step, index };
+      return { ...step, artifactFiles, index };
     });
   };
 
@@ -656,7 +660,7 @@ function visitStrings(value, callback) {
   }
 }
 
-function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
+function collectExclusions(root, pkg, vars, steps, artifacts) {
   const excludedPaths = new Set();
   excludedPaths.add(resolve(pkg.dir, 'build.lock'));
   for (const artifact of artifacts) {
@@ -686,27 +690,43 @@ function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
     const resolved = resolve(absPath);
     return excluded.some((item) => resolved === item || resolved.startsWith(`${item}${sep}`));
   };
+  return { excludedPaths, isExcluded };
+}
 
-  const files = {};
-  const collectPath = (absPath, key) => {
-    if (isExcluded(absPath)) return;
-    const stats = lstatSync(absPath);
-    if (stats.isDirectory()) {
-      for (const entry of readdirSync(absPath, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name))) {
-        collectPath(join(absPath, entry.name), `${key}/${entry.name}`);
-      }
-    } else if (stats.isSymbolicLink()) {
-      files[key] = `link:${readlinkSync(absPath)}`;
-    } else if (stats.isFile()) {
-      files[key] = hashPath(absPath);
+function collectPathTree(absPath, key, isExcluded, files) {
+  if (isExcluded(absPath)) return;
+  let stats;
+  try {
+    stats = lstatSync(absPath);
+  } catch {
+    return;
+  }
+  if (stats.isDirectory()) {
+    let entries;
+    try {
+      entries = readdirSync(absPath, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
     }
-  };
+    for (const entry of entries) {
+      collectPathTree(join(absPath, entry.name), `${key}/${entry.name}`, isExcluded, files);
+    }
+  } else if (stats.isSymbolicLink()) {
+    files[key] = `link:${readlinkSync(absPath)}`;
+  } else if (stats.isFile()) {
+    files[key] = hashPath(absPath);
+  }
+}
+
+function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
+  const { isExcluded } = collectExclusions(root, pkg, vars, steps, artifacts);
+  const files = {};
 
   for (const entry of readdirSync(pkg.dir, { withFileTypes: true })
     .sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name === '.git' || entry.name === 'node_modules') continue;
-    collectPath(join(pkg.dir, entry.name), entry.name);
+    collectPathTree(join(pkg.dir, entry.name), entry.name, isExcluded, files);
   }
 
   // Hash files explicitly referenced through ${ROOT}/... (for example scripts/precache.js).
@@ -722,7 +742,7 @@ function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
     const absPath = resolve(root, ref);
     if (isExcluded(absPath) || !existsSync(absPath)) continue;
     const normalized = ref.split(/[\\/]+/).filter(Boolean).join('/');
-    collectPath(absPath, `@root/${normalized}`);
+    collectPathTree(absPath, `@root/${normalized}`, isExcluded, files);
   }
 
   const sortedFiles = {};
@@ -751,7 +771,10 @@ function readBuildLock(lockPath) {
   if (!existsSync(lockPath)) return { present: false, valid: false, lock: null };
   try {
     const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-    if (!lock || typeof lock !== 'object' || lock.version !== 1 || typeof lock.hash !== 'string') {
+    const validVersion = lock && (lock.version === 1 || lock.version === 2);
+    const validSteps = lock?.version !== 2 ||
+      (lock.steps && typeof lock.steps === 'object' && !Array.isArray(lock.steps));
+    if (!validVersion || !validSteps || typeof lock.hash !== 'string') {
       return { present: true, valid: false, lock: null };
     }
     return { present: true, valid: true, lock };
@@ -762,12 +785,17 @@ function readBuildLock(lockPath) {
 
 function writeBuildLock(plan) {
   const lockPath = join(plan.pkg.dir, 'build.lock');
+  const steps = {};
+  for (const key of Object.keys(plan.lockSteps ?? {}).sort()) {
+    steps[key] = plan.lockSteps[key];
+  }
   const payload = {
-    version: 1,
+    version: 2,
     package: plan.pkg.name,
     hash: plan.snapshot.hash,
     options: plan.snapshot.options,
     files: plan.snapshot.files,
+    steps,
   };
   if (Object.keys(plan.snapshot.dependencies).length > 0) {
     payload.dependencies = plan.snapshot.dependencies;
@@ -790,6 +818,524 @@ function diffDependencies(lockDeps, currentDeps) {
   const previous = lockDeps && typeof lockDeps === 'object' ? lockDeps : {};
   const keys = new Set([...Object.keys(previous), ...Object.keys(currentDeps)]);
   return [...keys].sort().filter((key) => previous[key] !== currentDeps[key]);
+}
+
+function hashString(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function hashStepPayload(kind, payload) {
+  return createHash('sha256')
+    .update(`${kind}\n`)
+    .update(JSON.stringify(payload))
+    .digest('hex');
+}
+
+const STEP_INTERNAL_KEYS = new Set([
+  'vars', 'scope', 'conditionPassed', 'name', 'label', 'description', 'steps', 'build',
+  'index', 'artifactFiles', 'resolvedArtifacts', 'artifacts', 'id', 'explicitFiles',
+  'contextFiles', 'inputFiles', 'foreignKeys', 'planState', 'lockEntry',
+]);
+
+function stepConfigForLock(step) {
+  const config = {};
+  for (const key of Object.keys(step).sort()) {
+    if (STEP_INTERNAL_KEYS.has(key)) continue;
+    if (step[key] === undefined) continue;
+    config[key] = step[key];
+  }
+  return config;
+}
+
+function lockStepVars(step) {
+  const vars = {};
+  for (const key of ['PACKAGE', 'PARENT_PACKAGE', 'SUB_PACKAGE', 'SUBPACKAGE']) {
+    if (step.vars?.[key] !== undefined) vars[key] = String(step.vars[key]);
+  }
+  return vars;
+}
+
+function sortedObject(object) {
+  const result = {};
+  for (const key of Object.keys(object ?? {}).sort()) result[key] = object[key];
+  return result;
+}
+
+function interpolateMaybe(value, vars, context) {
+  if (typeof value !== 'string') return value;
+  try {
+    return interpolate(value, vars, context);
+  } catch {
+    return value;
+  }
+}
+
+function inventoryPackage(root, pkg, isExcluded) {
+  const inventory = new Map();
+  const add = (absPath, key) => {
+    if (isExcluded(absPath)) return;
+    let stats;
+    try {
+      stats = lstatSync(absPath);
+    } catch {
+      return;
+    }
+    if (stats.isDirectory()) {
+      let entries;
+      try {
+        entries = readdirSync(absPath, { withFileTypes: true })
+          .sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        add(join(absPath, entry.name), `${key}/${entry.name}`);
+      }
+    } else if (stats.isSymbolicLink()) {
+      inventory.set(key, { absPath, hash: `link:${readlinkSync(absPath)}` });
+    } else if (stats.isFile()) {
+      inventory.set(key, { absPath, hash: hashPath(absPath) });
+    }
+  };
+  for (const entry of readdirSync(pkg.dir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    add(join(pkg.dir, entry.name), entry.name);
+  }
+  return inventory;
+}
+
+function makePathFileCollector(root, pkg, isExcluded, inventory) {
+  const rootCache = new Map();
+  const collect = (rawAbs) => {
+    const abs = resolve(rawAbs);
+    if (!existsSync(abs) || isExcluded(abs)) return {};
+    const relPkg = relative(pkg.dir, abs);
+    if (relPkg === '' ||
+        (relPkg !== '..' && !relPkg.startsWith(`..${sep}`) && !isAbsolute(relPkg))) {
+      const prefix = relPkg === '' ? '' : relPkg.split(sep).join('/');
+      const out = {};
+      for (const [key, info] of inventory) {
+        if (!prefix || key === prefix || key.startsWith(`${prefix}/`)) out[key] = info.hash;
+      }
+      return out;
+    }
+    const relRoot = relative(root, abs);
+    if (relRoot === '' || relRoot === '..' ||
+        relRoot.startsWith(`..${sep}`) || isAbsolute(relRoot)) {
+      return {};
+    }
+    const keyPrefix = `@root/${relRoot.split(sep).join('/')}`;
+    if (!rootCache.has(keyPrefix)) {
+      const out = {};
+      collectPathTree(abs, keyPrefix, isExcluded, out);
+      rootCache.set(keyPrefix, out);
+    }
+    return { ...rootCache.get(keyPrefix) };
+  };
+  return collect;
+}
+
+function splitShellTokens(text) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let started = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote !== "'" && i + 1 < text.length) {
+        current += text[++i];
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        tokens.push(current);
+        current = '';
+        started = false;
+      }
+      continue;
+    }
+    current += ch;
+    started = true;
+  }
+  if (started) tokens.push(current);
+  return tokens;
+}
+
+function scanTextReferences(root, pkg, texts, isExcluded) {
+  const refs = new Set();
+  let sawDot = false;
+  const rootEscaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rootPattern = new RegExp(`${rootEscaped}[\\\\/]([^\\s"'\`|&;()<>:]+)`, 'g');
+  const addReferencePath = (rawAbs, stripPunctuation = false) => {
+    let abs = resolve(rawAbs);
+    if (!existsSync(abs) && stripPunctuation) {
+      const stripped = abs.replace(/[,;]+$/, '');
+      if (stripped !== abs && existsSync(stripped)) abs = resolve(stripped);
+    }
+    if (!existsSync(abs) || isExcluded(abs)) return;
+    if (abs === root || abs === pkg.dir) return;
+    refs.add(abs);
+  };
+  for (const rawText of texts) {
+    if (typeof rawText !== 'string' || !rawText) continue;
+    rootPattern.lastIndex = 0;
+    let match;
+    while ((match = rootPattern.exec(rawText)) !== null) {
+      const suffix = match[1].replace(/[,;]+$/, '');
+      if (!suffix) continue;
+      addReferencePath(resolve(root, suffix));
+    }
+    for (const token of splitShellTokens(rawText)) {
+      if (!token) continue;
+      const candidates = [];
+      if (token.includes('=') && !/^[A-Za-z]:[\\/]/.test(token)) {
+        candidates.push(token.slice(token.indexOf('=') + 1));
+      } else {
+        candidates.push(token);
+      }
+      for (let part of candidates) {
+        part = part.trim();
+        if (!part) continue;
+        if (part === '.' || part === './' || part === '.\\') {
+          sawDot = true;
+          continue;
+        }
+        if (part === '..' || part === '../' || part === '..\\') continue;
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(part)) continue;
+        if (part.startsWith('-')) continue;
+        if (part.startsWith(root)) {
+          const rest = part.slice(root.length);
+          if (rest.startsWith(':') || rest.startsWith('/:')) continue;
+        }
+        if (isAbsolute(part)) {
+          const abs = resolve(part);
+          if (abs === root || abs === pkg.dir) continue;
+          addReferencePath(abs);
+        } else {
+          const pkgAbs = resolve(pkg.dir, part);
+          const rootAbs = resolve(root, part);
+          if (pkgAbs === root || pkgAbs === pkg.dir) continue;
+          if (existsSync(pkgAbs)) {
+            addReferencePath(pkgAbs);
+          } else if (rootAbs !== root && existsSync(rootAbs)) {
+            addReferencePath(rootAbs);
+          }
+        }
+      }
+    }
+  }
+  return { refs, sawDot };
+}
+
+function parseDockerfileSources(dockerfilePath, pkgDir) {
+  let content;
+  try {
+    content = readFileSync(dockerfilePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const sources = [];
+  const lines = content.replace(/\\\r?\n/g, ' ').split(/\r?\n/);
+  for (let line of lines) {
+    line = line.trim();
+    if (!/^(?:COPY|ADD)\s+/i.test(line)) continue;
+    const rest = line.replace(/^(?:COPY|ADD)\s+/i, '');
+    let tokens;
+    if (rest.startsWith('[')) {
+      try {
+        tokens = JSON.parse(rest);
+      } catch {
+        tokens = splitShellTokens(rest);
+      }
+    } else {
+      tokens = splitShellTokens(rest);
+    }
+    if (!Array.isArray(tokens) || tokens.length < 2) continue;
+    if (tokens.some((token) => typeof token === 'string' && /^--from=/i.test(token))) continue;
+    const filtered = tokens.filter((token) => typeof token === 'string' && !token.startsWith('--'));
+    if (filtered.length < 2) continue;
+    for (const src of filtered.slice(0, -1)) {
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(src)) continue;
+      if (src.includes('*') || src.includes('?')) continue;
+      sources.push(resolve(pkgDir, src));
+    }
+  }
+  return sources;
+}
+
+function mergeFileMaps(target, source) {
+  for (const [key, hash] of Object.entries(source)) {
+    if (!(key in target)) target[key] = hash;
+  }
+}
+
+function gatherStepInputs(root, pkg, step, isExcluded, inventory, collectFiles) {
+  const texts = [];
+  let dockerfilePath = null;
+  let contextPath = null;
+  if (step.type === 'Dockerfile') {
+    dockerfilePath = resolve(
+      pkg.dir,
+      interpolate(step.dockerfile ?? 'Dockerfile', step.vars, `${pkg.name} Dockerfile`),
+    );
+    contextPath = resolve(
+      pkg.dir,
+      interpolate(step.context ?? '.', step.vars, `${pkg.name} Dockerfile context`),
+    );
+    texts.push(interpolateMaybe(step.dockerfile ?? 'Dockerfile', step.vars, `${pkg.name} Dockerfile`));
+    if (step.args && typeof step.args === 'object') {
+      for (const value of Object.values(step.args)) {
+        texts.push(interpolateMaybe(String(value), step.vars, `${pkg.name} Dockerfile arg`));
+      }
+    }
+  } else if (step.type === 'cmd') {
+    texts.push(interpolateMaybe(step.cmd, step.vars, `${pkg.name} cmd`));
+    if (step.cwd) texts.push(interpolateMaybe(step.cwd, step.vars, `${pkg.name} cmd cwd`));
+  } else if (step.type === 'copy') {
+    texts.push(interpolateMaybe(step.src, step.vars, `${pkg.name} copy src`));
+  }
+
+  const { refs, sawDot } = scanTextReferences(root, pkg, texts, isExcluded);
+  if (dockerfilePath && existsSync(dockerfilePath) && !isExcluded(dockerfilePath)) {
+    refs.add(resolve(dockerfilePath));
+  }
+  const dockerfiles = new Set(refs);
+  if (dockerfilePath && existsSync(dockerfilePath)) dockerfiles.add(resolve(dockerfilePath));
+  for (const file of [...dockerfiles]) {
+    let stats;
+    try {
+      stats = statSync(file);
+    } catch {
+      continue;
+    }
+    if (!stats.isFile() || !/dockerfile/i.test(basename(file))) continue;
+    for (const src of parseDockerfileSources(file, pkg.dir)) {
+      if (existsSync(src) && !isExcluded(src)) refs.add(resolve(src));
+    }
+  }
+
+  const explicitFiles = {};
+  for (const ref of refs) mergeFileMaps(explicitFiles, collectFiles(ref));
+  const contextFiles = {};
+  if (step.type === 'Dockerfile' && contextPath && existsSync(contextPath) &&
+      !isExcluded(contextPath)) {
+    mergeFileMaps(contextFiles, collectFiles(contextPath));
+  }
+  if (step.type === 'cmd' && Object.keys(explicitFiles).length === 0 && sawDot) {
+    for (const [key, info] of inventory) explicitFiles[key] = info.hash;
+  }
+  return { explicitFiles, contextFiles };
+}
+
+function annotateStepArtifacts(root, pkg, steps) {
+  for (const step of steps) {
+    step.resolvedArtifacts = [];
+    for (const spec of step.artifactFiles ?? []) {
+      step.resolvedArtifacts.push(resolveArtifact(root, pkg, spec, step.vars));
+    }
+    if (step.type === 'sub-build') {
+      annotateStepArtifacts(root, pkg, step.steps);
+    }
+  }
+}
+
+function collectResolvedStepArtifacts(steps, out) {
+  for (const step of steps) {
+    for (const artifact of step.resolvedArtifacts ?? []) out.push(artifact);
+    if (step.type === 'sub-build') collectResolvedStepArtifacts(step.steps, out);
+  }
+  return out;
+}
+
+function annotateStepInputs(root, pkg, steps, isExcluded, inventory, collectFiles) {
+  for (const step of steps) {
+    if (step.type === 'sub-build') {
+      annotateStepInputs(root, pkg, step.steps, isExcluded, inventory, collectFiles);
+    } else {
+      const { explicitFiles, contextFiles } = gatherStepInputs(
+        root, pkg, step, isExcluded, inventory, collectFiles,
+      );
+      step.explicitFiles = sortedObject(explicitFiles);
+      step.contextFiles = sortedObject(contextFiles);
+    }
+  }
+}
+
+function branchExplicitKeys(step) {
+  const keys = new Set();
+  if (step.type === 'sub-build') {
+    for (const child of step.steps) {
+      for (const key of branchExplicitKeys(child)) keys.add(key);
+    }
+  } else {
+    for (const key of Object.keys(step.explicitFiles ?? {})) keys.add(key);
+  }
+  return keys;
+}
+
+function applyForeignFileFilter(steps, inheritedForeign = new Set()) {
+  const branchKeys = new Map(steps.map((step) => [step, branchExplicitKeys(step)]));
+  for (const step of steps) {
+    const foreign = new Set(inheritedForeign);
+    const own = branchKeys.get(step);
+    for (const other of steps) {
+      if (other === step) continue;
+      if (other.type !== 'sub-build' && step.type !== 'sub-build') continue;
+      const otherKeys = branchKeys.get(other);
+      for (const key of otherKeys) {
+        if (!own.has(key)) foreign.add(key);
+      }
+    }
+    step.foreignKeys = foreign;
+    if (step.type === 'sub-build') {
+      applyForeignFileFilter(step.steps, foreign);
+    } else {
+      const inputFiles = { ...(step.explicitFiles ?? {}) };
+      mergeFileMaps(inputFiles, step.contextFiles ?? {});
+      for (const key of foreign) delete inputFiles[key];
+      step.inputFiles = sortedObject(inputFiles);
+    }
+  }
+}
+
+function stepListCombinedHash(parts) {
+  return hashStepPayload('build-native-list-v1', parts);
+}
+
+function planStepList(root, pkg, steps, state, forcedReason = null) {
+  const leaves = [];
+  let upstream = null;
+  let anyDirty = false;
+  const combinedParts = [];
+  for (const step of steps) {
+    if (!step.conditionPassed) {
+      step.planState = { active: false, dirty: false, reason: 'condition not met' };
+      continue;
+    }
+    if (step.type === 'sub-build') {
+      const missingGroup = step.resolvedArtifacts.filter((artifact) => !artifact.present);
+      let childForceReason = forcedReason;
+      if (!childForceReason && missingGroup.length > 0) {
+        childForceReason = `missing artifacts: ${missingGroup.map((artifact) => artifact.display).join(', ')}`;
+      }
+      const childResult = planStepList(root, pkg, step.steps, state, childForceReason);
+      leaves.push(...childResult.leaves);
+      const groupHash = hashStepPayload('build-native-group-v1', {
+        config: stepConfigForLock(step),
+        scope: step.scope,
+        vars: lockStepVars(step),
+        children: childResult.combinedHash,
+      });
+      const groupDirty = childResult.anyDirty || Boolean(childForceReason) || missingGroup.length > 0;
+      step.planState = {
+        active: true,
+        dirty: groupDirty,
+        reason: missingGroup.length > 0
+          ? `missing artifacts: ${missingGroup.map((artifact) => artifact.display).join(', ')}`
+          : childResult.anyDirty
+            ? 'sub-build has steps to rebuild'
+            : 'up to date',
+      };
+      anyDirty = anyDirty || groupDirty;
+      upstream = { hash: groupHash, dirty: groupDirty };
+      combinedParts.push(groupHash);
+      continue;
+    }
+
+    const stepUpstreamHash = upstream ? upstream.hash : null;
+    const upstreamDirty = upstream ? upstream.dirty : false;
+    const stepHash = hashStepPayload('build-native-step-v1', {
+      config: stepConfigForLock(step),
+      scope: step.scope,
+      vars: lockStepVars(step),
+      files: step.inputFiles,
+      options: state.options,
+      dependencies: state.dependencySnapshots,
+      upstreamHash: stepUpstreamHash,
+    });
+    const computedEntry = {
+      hash: stepHash,
+      files: step.inputFiles,
+      upstreamHash: stepUpstreamHash,
+    };
+    let oldEntry = state.lockStepsOld[step.id];
+    let migrated = false;
+    if (!oldEntry && state.v1Files) {
+      const keys = Object.keys(step.inputFiles);
+      if (keys.every((key) => state.v1Files[key] === step.inputFiles[key])) {
+        oldEntry = computedEntry;
+        migrated = true;
+      }
+    }
+    const missing = step.resolvedArtifacts.filter((artifact) => !artifact.present);
+    const lockCurrent = Boolean(
+      oldEntry && typeof oldEntry.hash === 'string' && oldEntry.hash === stepHash &&
+      missing.length === 0,
+    );
+    let dirty = false;
+    let reason = '';
+    if (forcedReason) {
+      dirty = true;
+      reason = forcedReason;
+    } else if (upstreamDirty) {
+      dirty = true;
+      reason = 'an earlier step needs rebuilding';
+    } else if (missing.length > 0) {
+      dirty = true;
+      reason = `missing artifacts: ${missing.map((artifact) => artifact.display).join(', ')}`;
+    } else if (!oldEntry || typeof oldEntry.hash !== 'string') {
+      dirty = true;
+      reason = 'no step lock';
+    } else if (oldEntry.hash !== stepHash) {
+      dirty = true;
+      const changedFiles = diffLockFiles(oldEntry.files, step.inputFiles);
+      if (changedFiles.length > 0) {
+        const shown = changedFiles.slice(0, 4).join(', ');
+        const more = changedFiles.length > 4 ? ` and ${changedFiles.length - 4} more` : '';
+        reason = `inputs changed: ${shown}${more}`;
+      } else if (oldEntry.upstreamHash !== undefined &&
+                 oldEntry.upstreamHash !== stepUpstreamHash) {
+        reason = 'earlier step changed';
+      } else {
+        reason = 'step definition changed';
+      }
+    }
+    if (!dirty && migrated) state.seedEntries[step.id] = computedEntry;
+    step.lockEntry = computedEntry;
+    step.planState = {
+      active: true,
+      dirty,
+      reason: dirty ? reason : 'up to date',
+      missingArtifacts: missing,
+    };
+    leaves.push({
+      id: step.id,
+      step,
+      hash: stepHash,
+      files: step.inputFiles,
+      missing,
+      dirty,
+      lockCurrent,
+      reason,
+      entry: computedEntry,
+    });
+    anyDirty = anyDirty || dirty;
+    upstream = { hash: stepHash, dirty };
+    combinedParts.push(stepHash);
+  }
+  return { leaves, anyDirty, combinedHash: stepListCombinedHash(combinedParts) };
 }
 
 function stepName(step) {
@@ -862,9 +1408,10 @@ function describeStep(step, pkg, vars, root) {
   return `cmd: ${interpolate(step.cmd, vars, `${pkg.name} cmd`)}`;
 }
 
-function planSteps(pkg, rawSteps, vars, root, scope = []) {
+function planSteps(pkg, rawSteps, vars, root, scope = [], pathPrefix = '') {
   return rawSteps.map((step) => {
     const isSubBuild = step.type === 'sub-build';
+    const stepId = pathPrefix ? `${pathPrefix}/${step.index}` : String(step.index);
     const stepVars = isSubBuild ? {
       ...vars,
       PACKAGE: step.subPackage,
@@ -882,6 +1429,7 @@ function planSteps(pkg, rawSteps, vars, root, scope = []) {
     try {
       planned = {
         ...step,
+        id: stepId,
         vars: stepVars,
         scope,
         conditionPassed,
@@ -893,7 +1441,7 @@ function planSteps(pkg, rawSteps, vars, root, scope = []) {
       throw new CliError(`${pkg.configPath}: ${error.message}`);
     }
     if (isSubBuild) {
-      planned.steps = planSteps(pkg, step.steps, stepVars, root, [...scope, step.subPackage]);
+      planned.steps = planSteps(pkg, step.steps, stepVars, root, [...scope, step.subPackage], stepId);
     }
     return planned;
   });
@@ -932,84 +1480,149 @@ function planPackage(root, pkg, opts, dependencyPlans = []) {
     PKG_DIR: pkg.dir,
   };
   const steps = planSteps(pkg, pkg.steps, vars, root);
+  const dependencySnapshots = {};
+  for (const dependencyPlan of dependencyPlans) {
+    dependencySnapshots[dependencyPlan.pkg.name] = dependencyPlan.snapshot.hash;
+  }
+  const sortedDependencySnapshots = sortedObject(dependencySnapshots);
+
+  const packageArtifacts = pkg.artifactFiles.map((spec) => resolveArtifact(root, pkg, spec, vars));
+  annotateStepArtifacts(root, pkg, steps);
   const artifactSpecs = [
-    ...pkg.artifactFiles.map((spec) => ({ spec, vars })),
-    ...collectStepArtifacts(steps, []),
+    ...packageArtifacts.map((artifact) => artifact),
+    ...collectResolvedStepArtifacts(steps, []),
   ];
   const artifacts = [];
   const seenArtifacts = new Set();
-  for (const item of artifactSpecs) {
-    const artifact = resolveArtifact(root, pkg, item.spec, item.vars);
+  for (const artifact of artifactSpecs) {
     const key = artifact.candidates.join('\0');
     if (seenArtifacts.has(key)) continue;
     seenArtifacts.add(key);
     artifacts.push(artifact);
   }
+
+  const snapshot = snapshotInputs(
+    root, pkg, vars, steps, artifacts, opts, sortedDependencySnapshots,
+  );
+  const { isExcluded } = collectExclusions(root, pkg, vars, steps, artifacts);
+  const inventory = inventoryPackage(root, pkg, isExcluded);
+  const collectFiles = makePathFileCollector(root, pkg, isExcluded, inventory);
+  annotateStepInputs(root, pkg, steps, isExcluded, inventory, collectFiles);
+  applyForeignFileFilter(steps);
+
   const activeSteps = flattenActiveSteps(steps);
+  const packageMissing = packageArtifacts.filter((artifact) => !artifact.present);
+  const packageArtifactsPresent = packageMissing.length === 0;
   const missing = artifacts.filter((artifact) => !artifact.present);
-  const dependencySnapshots = {};
-  for (const dependencyPlan of dependencyPlans) {
-    dependencySnapshots[dependencyPlan.pkg.name] = dependencyPlan.snapshot.hash;
-  }
-  const snapshot = snapshotInputs(root, pkg, vars, steps, artifacts, opts, dependencySnapshots);
+  const rebuildingDependencies = dependencyPlans
+    .filter((dependencyPlan) => !dependencyPlan.skip)
+    .map((dependencyPlan) => dependencyPlan.pkg.name);
+
   const lockPath = join(pkg.dir, 'build.lock');
   const lockInfo = readBuildLock(lockPath);
-  const lockMatches = lockInfo.valid && lockInfo.lock.hash === snapshot.hash;
-  const artifactsPresent = missing.length === 0;
-  const upToDate = artifactsPresent && lockMatches;
+  const oldLock = lockInfo.valid ? lockInfo.lock : null;
+  const lockStepsOld = oldLock?.version === 2 && oldLock.steps ? { ...oldLock.steps } : {};
+
+  let v1Files = null;
+  if (!opts.force && oldLock?.version === 1 && packageArtifactsPresent &&
+      rebuildingDependencies.length === 0 &&
+      JSON.stringify(oldLock.options ?? {}) === JSON.stringify(snapshot.options) &&
+      JSON.stringify(sortedObject(oldLock.dependencies ?? {})) ===
+        JSON.stringify(sortedDependencySnapshots) &&
+      oldLock.files && oldLock.files['build.json'] === snapshot.files['build.json']) {
+    v1Files = oldLock.files;
+  }
+
+  let forcedReason = null;
+  if (opts.force) {
+    forcedReason = '--force';
+  } else if (rebuildingDependencies.length > 0) {
+    forcedReason = `dependencies need rebuilding: ${rebuildingDependencies.join(', ')}`;
+  } else if (packageMissing.length > 0) {
+    forcedReason = `missing artifacts: ${packageMissing.map((artifact) => artifact.display).join(', ')}`;
+  }
+
+  const state = {
+    options: snapshot.options,
+    dependencySnapshots: sortedDependencySnapshots,
+    lockStepsOld,
+    v1Files,
+    seedEntries: {},
+  };
+  const result = planStepList(root, pkg, steps, state, forcedReason);
+  const leaves = result.leaves;
+  const lockSteps = { ...lockStepsOld, ...state.seedEntries };
+  const lockCurrent = lockInfo.valid && (leaves.length > 0
+    ? leaves.every((leaf) => leaf.lockCurrent)
+    : oldLock.hash === snapshot.hash);
+
+  let tasks = [];
+  if (leaves.length > 0) {
+    for (const leaf of leaves) {
+      if (!leaf.dirty) continue;
+      tasks.push({ plan: null, leaf, step: leaf.step });
+    }
+  } else if (!opts.force && rebuildingDependencies.length === 0 && !lockCurrent) {
+    tasks.push({ plan: null, leaf: null, step: null, writeLockOnly: true });
+  }
+
+  const skip = tasks.length === 0 && packageArtifactsPresent &&
+    rebuildingDependencies.length === 0;
 
   let buildReason = '';
-  if (missing.length > 0) {
-    buildReason = `missing artifacts: ${missing.map((artifact) => artifact.display).join(', ')}`;
-  } else if (!lockInfo.present) {
-    buildReason = 'no build.lock';
-  } else if (!lockInfo.valid) {
-    buildReason = 'invalid build.lock';
-  } else if (!lockMatches) {
-    const changedFiles = diffLockFiles(lockInfo.lock.files, snapshot.files);
-    const changedDependencies = diffDependencies(lockInfo.lock.dependencies, snapshot.dependencies);
-    if (changedFiles.length > 0) {
-      const shown = changedFiles.slice(0, 4).join(', ');
-      const more = changedFiles.length > 4 ? ` and ${changedFiles.length - 4} more` : '';
-      buildReason = `inputs changed: ${shown}${more}`;
-    } else if (JSON.stringify(lockInfo.lock.options) !== JSON.stringify(snapshot.options)) {
-      buildReason = 'build options changed';
-    } else if (changedDependencies.length > 0) {
-      buildReason = `dependency inputs changed: ${changedDependencies.join(', ')}`;
+  if (!skip) {
+    const dirtyLeaves = leaves.filter((leaf) => leaf.dirty);
+    if (dirtyLeaves.length > 0) {
+      const reasons = [...new Set(dirtyLeaves.map((leaf) => leaf.reason))];
+      const first = dirtyLeaves[0];
+      const scope = first.step.scope?.length ? `${first.step.scope.join('/')} · ` : '';
+      if (reasons.length === 1 && dirtyLeaves.length > 1) {
+        buildReason = reasons[0];
+      } else if (dirtyLeaves.length === 1) {
+        buildReason = `${scope}${first.reason}`;
+      } else {
+        buildReason = `${scope}${first.reason} (+${dirtyLeaves.length - 1} more steps)`;
+      }
+    } else if (!packageArtifactsPresent) {
+      buildReason = `missing artifacts: ${packageMissing.map((artifact) => artifact.display).join(', ')}`;
+    } else if (!lockInfo.present) {
+      buildReason = 'no build.lock';
+    } else if (!lockInfo.valid) {
+      buildReason = 'invalid build.lock';
     } else {
       buildReason = 'build.lock is out of date';
     }
   }
-  const rebuildingDependencies = dependencyPlans
-    .filter((dependencyPlan) => !dependencyPlan.skip)
-    .map((dependencyPlan) => dependencyPlan.pkg.name);
-  if (upToDate && !opts.force && rebuildingDependencies.length > 0) {
-    buildReason = `dependencies need rebuilding: ${rebuildingDependencies.join(', ')}`;
-  }
-  if (upToDate && opts.force) buildReason = '--force';
-  const skip = upToDate && !opts.force && rebuildingDependencies.length === 0;
 
-  return {
+  const plan = {
     pkg,
     vars,
     steps,
     activeSteps,
     artifacts,
+    packageArtifacts,
+    packageMissing,
     missing,
+    tasks,
+    leaves,
     snapshot,
     lockPath,
-    lockMatches,
-    lockState: lockMatches
+    lockSteps,
+    lockMatches: lockCurrent,
+    lockState: lockCurrent
       ? 'ok'
       : !lockInfo.present
         ? 'missing'
         : !lockInfo.valid
           ? 'invalid'
           : 'stale',
-    upToDate,
+    upgradeLock: oldLock?.version === 1 && Object.keys(state.seedEntries).length > 0,
+    upToDate: skip,
     skip,
     reason: buildReason || 'up to date',
   };
+  for (const task of tasks) task.plan = plan;
+  return plan;
 }
 
 // ---------------------------------------------------------------------------
@@ -1424,9 +2037,11 @@ function printList(plans, root) {
       ? ` missing: ${plan.missing.map((artifact) => artifact.display).join(', ')}`
       : '';
     const active = plan.activeSteps
-      .map((step) => (step.scope?.length
-        ? `${step.scope.join('/')}:${step.name}`
-        : step.name))
+      .map((step) => {
+        const prefix = step.scope?.length ? `${step.scope.join('/')}:` : '';
+        const state = step.planState?.dirty ? 'build' : 'skip';
+        return `${prefix}${step.name}(${state})`;
+      })
       .join(', ') || 'no steps';
     const deps = plan.pkg.dependsOn.length
       ? `  deps: ${plan.pkg.dependsOn.join(', ')}`
@@ -1472,7 +2087,14 @@ function cleanPackages(plans, opts) {
 
 function printPlannedStep(step, indent = '  ', parentActive = true) {
   const active = parentActive && step.conditionPassed;
-  const suffix = active ? '' : '  [skipped: condition not met]';
+  let suffix = '';
+  if (!active) {
+    suffix = '  [skipped: condition not met]';
+  } else if (step.planState?.dirty) {
+    suffix = `  [run: ${step.planState.reason}]`;
+  } else if (step.planState) {
+    suffix = '  [skip: up to date]';
+  }
   console.log(`${indent}- ${step.description}${suffix}`);
   if (step.type === 'sub-build') {
     for (const child of step.steps) printPlannedStep(child, `${indent}  `, active);
@@ -1548,23 +2170,19 @@ async function main() {
   const tasks = [];
   for (const plan of plans) {
     if (plan.skip) continue;
-    const planTasks = [];
-    if (plan.activeSteps.length === 0) {
-      planTasks.push({ plan, step: null, label: `${plan.pkg.name} · no active steps` });
-    } else {
-      for (const step of plan.activeSteps) {
-        const scope = step.scope?.length ? `${step.scope.join(' · ')} · ` : '';
-        planTasks.push({
-          plan,
-          step,
-          label: `${plan.pkg.name} · ${scope}${step.label}`,
-        });
-      }
+    const planTasks = plan.tasks.length > 0
+      ? plan.tasks
+      : [{ plan, leaf: null, step: null, writeLockOnly: true }];
+    for (const planTask of planTasks) {
+      const step = planTask.step;
+      const scope = step?.scope?.length ? `${step.scope.join(' · ')} · ` : '';
+      tasks.push({
+        ...planTask,
+        label: step
+          ? `${plan.pkg.name} · ${scope}${step.label}`
+          : `${plan.pkg.name} · no active steps`,
+      });
     }
-    planTasks.forEach((task, index) => {
-      task.lastOfPackage = index === planTasks.length - 1;
-      tasks.push(task);
-    });
   }
 
   const mode = !opts.progress
@@ -1580,6 +2198,7 @@ async function main() {
   for (const plan of plans) {
     if (plan.skip) {
       skipped++;
+      if (plan.upgradeLock) writeBuildLock(plan);
       if (mode !== 'off') {
         progress.log(
           `↷ ${plan.pkg.name}: up to date (${plan.artifacts.length}/${plan.artifacts.length} artifacts present) - skipping`,
@@ -1599,7 +2218,8 @@ async function main() {
 
   let currentTask = null;
   try {
-    for (const task of tasks) {
+    for (let taskIndex = 0; taskIndex < tasks.length; taskIndex++) {
+      const task = tasks[taskIndex];
       currentTask = task;
       progress.startStep(task.label);
       const stepStart = Date.now();
@@ -1608,10 +2228,17 @@ async function main() {
       }
       const elapsed = (Date.now() - stepStart) / 1000;
       progress.finishStep(task.label, elapsed);
-      if (task.lastOfPackage) {
-        const lockPath = writeBuildLock(task.plan);
-        if (opts.verbose) progress.log(`  wrote ${displayPath(opts.root, lockPath)}`);
+      if (task.step && task.leaf) {
+        task.plan.lockSteps[task.leaf.id] = task.leaf.entry;
+        for (let next = taskIndex + 1; next < tasks.length; next++) {
+          const later = tasks[next];
+          if (later.plan === task.plan && later.leaf) {
+            delete task.plan.lockSteps[later.leaf.id];
+          }
+        }
       }
+      const lockPath = writeBuildLock(task.plan);
+      if (opts.verbose) progress.log(`  wrote ${displayPath(opts.root, lockPath)}`);
     }
     // Count packages that actually ran at least one task.
     const builtPlans = new Set(tasks.map((task) => task.plan));

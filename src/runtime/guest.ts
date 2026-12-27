@@ -39,6 +39,15 @@ const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 40n, 59n, 80n, 81n
   280n, 332n]);
 const R = { rax: 2216, rbx: 2232, rcx: 2248, rdx: 2264, rsi: 2280, rdi: 2296,
   rsp: 2312, rip: 2472, r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
+// State offsets of the general purpose registers in x86 encoding order.
+const X86_GPR_OFFSETS = [
+  2216, 2248, 2264, 2232, 2312, 2328, 2280, 2296,
+  2344, 2360, 2376, 2392, 2408, 2424, 2440, 2456,
+];
+const STATE_XMM = 16;
+const STATE_X87_STACK = 2480;
+const STATE_FPU = 2768;
+const U64_MAX = 0xffffffffffffffffn;
 
 type PrecompiledBase = [string, number];
 type ProgramHeaderInfo = { addr?: bigint; count?: bigint; base?: bigint; entry?: bigint };
@@ -123,6 +132,7 @@ type Process = {
   signalActions: Map<bigint, bigint[]>;
   robustList?: bigint;
   rseq?: bigint;
+  rlimits?: Record<number, [bigint, bigint]>;
   cwd: string;
   fds: Map<number, FileDescriptor>;
   cloexec: Set<number>;
@@ -448,15 +458,16 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (text) out(text);
   };
   const writeTermios = (address: bigint, termios: Termios) => {
-    for (let offset = 0; offset < 60; offset += 4) store(address + BigInt(offset), 4, 0n);
+    // Kernel struct termios: four tcflag_t fields, c_line, and c_cc[19].
+    for (let offset = 0; offset < 36; offset += 4) {
+      store(address + BigInt(offset), 4, 0n);
+    }
     store(address, 4, BigInt(termios.iflag >>> 0));
     store(address + 4n, 4, BigInt(termios.oflag >>> 0));
     store(address + 8n, 4, BigInt(termios.cflag >>> 0));
     store(address + 12n, 4, BigInt(termios.lflag >>> 0));
     termios.cc.forEach((value, index) =>
       store(address + 17n + BigInt(index), 1, BigInt(value & 0xff)));
-    store(address + 52n, 4, 38400n);
-    store(address + 56n, 4, 38400n);
   };
   const readTermios = (address: bigint, termios: Termios) => {
     termios.iflag = Number(load(address, 4)) >>> 0;
@@ -1857,18 +1868,14 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const tid = signed32(a), signal = signed32(b);
       if (signal < 0 || signal > 64) return -22n; // -EINVAL
       if (tid !== current.pid) return -3n; // -ESRCH (one thread per process)
-      if (signal === 0) return 0n;
-      if (current.signalMask & (1n << BigInt(signal - 1))) return 0n;
-      const action = current.signalActions.get(BigInt(signal));
-      const handler = action ? action[0] : 0n;
-      if (handler === 1n) return 0n; // SIG_IGN
-      if (handler === 0n) {
-        // Default actions: ignore/continue/stop signals that cannot be
-        // represented here; terminate for fatal signals.
-        if ([17, 18, 19, 20, 21, 22, 23, 28].includes(signal)) return 0n;
-        throw new Exit(128 + signal);
-      }
-      return 0n; // handlers are recorded but not yet invoked
+      return deliverSignal(signal);
+    }
+    if (nr === 234n) { // tgkill(tgid, tid, signal)
+      const tgid = signed32(a), tid = signed32(b), signal = signed32(c);
+      if (signal < 0 || signal > 64) return -22n; // -EINVAL
+      if (tgid <= 0 || tid <= 0) return -22n; // -EINVAL
+      if (tgid !== current.pid || tid !== current.pid) return -3n; // -ESRCH
+      return deliverSignal(signal);
     }
     if (nr === 79n) { // getcwd
       const path = new TextEncoder().encode(`${current.cwd}\0`);
@@ -1948,6 +1955,45 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         return 0n;
       }
       return -22n; // -EINVAL for unsupported options
+    }
+    if (nr === 302n) { // prlimit64(pid, resource, new_limit, old_limit)
+      const pid = signed32(a);
+      const resource = signed32(b);
+      if (pid !== 0 && pid !== current.pid) return -3n; // -ESRCH
+      if (resource < 0 || resource > 15) return -22n; // -EINVAL
+      const defaults: Record<number, [bigint, bigint]> = {
+        0: [U64_MAX, U64_MAX], // RLIMIT_CPU
+        1: [U64_MAX, U64_MAX], // RLIMIT_FSIZE
+        2: [U64_MAX, U64_MAX], // RLIMIT_DATA
+        3: [8n << 20n, U64_MAX], // RLIMIT_STACK
+        4: [0n, U64_MAX], // RLIMIT_CORE
+        5: [U64_MAX, U64_MAX], // RLIMIT_RSS
+        6: [U64_MAX, U64_MAX], // RLIMIT_NPROC
+        7: [1024n, 1048576n], // RLIMIT_NOFILE
+        8: [8n << 20n, U64_MAX], // RLIMIT_MEMLOCK
+        9: [U64_MAX, U64_MAX], // RLIMIT_AS
+        10: [U64_MAX, U64_MAX], // RLIMIT_LOCKS
+        11: [U64_MAX, U64_MAX], // RLIMIT_SIGPENDING
+        12: [U64_MAX, U64_MAX], // RLIMIT_MSGQUEUE
+        13: [0n, 0n], // RLIMIT_NICE
+        14: [0n, 0n], // RLIMIT_RTPRIO
+        15: [U64_MAX, U64_MAX], // RLIMIT_RTTIME
+      };
+      const limits = current.rlimits ??= {};
+      let limit = limits[resource] ?? defaults[resource];
+      if (c !== 0n) {
+        const nextCur = load(c, 8);
+        const nextMax = load(c + 8n, 8);
+        if (nextCur > nextMax) return -22n; // -EINVAL
+        limit = [nextCur, nextMax];
+        limits[resource] = limit;
+      }
+      const oldLimit = get('r10');
+      if (oldLimit !== 0n) {
+        store(oldLimit, 8, limit[0]);
+        store(oldLimit + 8n, 8, limit[1]);
+      }
+      return 0n;
     }
     if (nr === 218n) return BigInt(current.pid); // set_tid_address
     if (nr === 16n) { // ioctl: standard streams are backed by the browser terminal
@@ -2373,7 +2419,127 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     return BigInt(pid);
   }
 
+  function deliverSignal(signal) {
+    if (signal === 0) return 0n;
+    if (current.signalMask & (1n << BigInt(signal - 1))) return 0n;
+    const action = current.signalActions.get(BigInt(signal));
+    const handler = action ? action[0] : 0n;
+    if (handler === 1n) return 0n; // SIG_IGN
+    if (handler === 0n) {
+      // Default actions: ignore/continue/stop signals that cannot be
+      // represented here; terminate for fatal signals.
+      if ([17, 18, 19, 20, 21, 22, 23, 28].includes(signal)) return 0n;
+      throw new Exit(128 + signal);
+    }
+    return 0n; // handlers are recorded but not yet invoked
+  }
+
+  function fxSaveInstruction(pc) {
+    if (pc < 0n || pc >= BigInt(GUEST_LIMIT - 16)) return null;
+    const start = Number(pc);
+    let i = start;
+    let rex = 0;
+    while (i < GUEST_LIMIT) {
+      const byte = memoryBytes[i];
+      if (byte === 0x66 || byte === 0x67 || byte === 0x26 || byte === 0x2e ||
+          byte === 0x36 || byte === 0x3e || byte === 0x64 || byte === 0x65 ||
+          byte === 0xf0 || byte === 0xf2 || byte === 0xf3) {
+        i++;
+        continue;
+      }
+      if ((byte & 0xf0) === 0x40) {
+        rex = byte;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (memoryBytes[i] !== 0x0f || memoryBytes[i + 1] !== 0xae) return null;
+    const modrm = memoryBytes[i + 2];
+    const mod = modrm >> 6;
+    const op = (modrm >> 3) & 7;
+    const rm = modrm & 7;
+    if (mod === 3) return { op, address: null };
+    let at = i + 3;
+    let baseReg = -1;
+    let indexReg = -1;
+    let scale = 1;
+    let ripRelative = false;
+    let dispKind = 0;
+    const rexB = rex & 1;
+    const rexX = (rex >> 1) & 1;
+    if (rm === 4) {
+      const sib = memoryBytes[at++];
+      scale = 1 << (sib >> 6);
+      const indexField = (sib >> 3) & 7;
+      const baseField = sib & 7;
+      if (!(indexField === 4 && rexX === 0)) indexReg = indexField + (rexX ? 8 : 0);
+      if (mod === 0 && baseField === 5) {
+        dispKind = 4;
+      } else {
+        baseReg = baseField + (rexB ? 8 : 0);
+      }
+    } else if (mod === 0 && rm === 5) {
+      ripRelative = true;
+      dispKind = 4;
+    } else {
+      baseReg = rm + (rexB ? 8 : 0);
+    }
+    if (mod === 1) dispKind = 1;
+    else if (mod === 2) dispKind = 4;
+    let displacement = 0;
+    if (dispKind === 1) {
+      displacement = memoryView.getInt8(at);
+      at += 1;
+    } else if (dispKind === 4) {
+      displacement = memoryView.getInt32(at, true);
+      at += 4;
+    }
+    const gpr = (index) => memoryView.getBigUint64(
+      STATE + X86_GPR_OFFSETS[index], true);
+    let address;
+    if (ripRelative) {
+      address = BigInt.asUintN(64, pc + BigInt(at - start) + BigInt(displacement));
+    } else {
+      let value = 0n;
+      if (baseReg >= 0) value += gpr(baseReg);
+      if (indexReg >= 0) value += gpr(indexReg) * BigInt(scale);
+      address = BigInt.asUintN(64, value + BigInt(displacement));
+    }
+    return { op, address };
+  }
+
+  function fxSaveToGuest(address) {
+    if (address > BigInt(GUEST_LIMIT - 512)) return;
+    const buffer = new Uint8Array(512);
+    buffer.set(memoryBytes.subarray(STATE_FPU, STATE_FPU + 32), 0);
+    for (let i = 0; i < 8; i++) {
+      const entry = STATE_X87_STACK + i * 16 + 6;
+      buffer.set(memoryBytes.subarray(entry, entry + 10), 32 + i * 16);
+    }
+    for (let i = 0; i < 16; i++) {
+      const entry = STATE_XMM + i * 64;
+      buffer.set(memoryBytes.subarray(entry, entry + 16), 160 + i * 16);
+    }
+    writeBytes(address, buffer);
+  }
+
+  function fxRestoreFromGuest(address) {
+    if (address > BigInt(GUEST_LIMIT - 512)) return;
+    const buffer = readBytes(address, 512);
+    memoryBytes.set(buffer.subarray(0, 32), STATE_FPU);
+    for (let i = 0; i < 8; i++) {
+      const entry = STATE_X87_STACK + i * 16 + 6;
+      memoryBytes.set(buffer.subarray(32 + i * 16, 32 + i * 16 + 10), entry);
+    }
+    for (let i = 0; i < 16; i++) {
+      const entry = STATE_XMM + i * 64;
+      memoryBytes.set(buffer.subarray(160 + i * 16, 160 + i * 16 + 16), entry);
+    }
+  }
+
   let pendingJump = null;
+  let suppressRemillError = false;
   let selfTarget = null;
 
   function dispatch(pc) {
@@ -2515,6 +2681,16 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     }
     if (name === '__remill_sync_hyper_call') return (_, mem, kind) => {
       const call = Number(kind);
+      if (call === 0x101) { // FXSAVE / FXRSTOR (emitted before __remill_error)
+        const instruction = fxSaveInstruction(get('rip'));
+        if (instruction && instruction.address !== null &&
+            (instruction.op === 0 || instruction.op === 1)) {
+          if (instruction.op === 0) fxSaveToGuest(instruction.address);
+          else fxRestoreFromGuest(instruction.address);
+          suppressRemillError = true;
+        }
+        return mem;
+      }
       if (call === 0x102) { // CPUID
         const leaf = Number(get('rax') & 0xffffffffn);
         const subleaf = Number(get('rcx') & 0xffffffffn);
@@ -2581,6 +2757,14 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (/^__remill_(flag_computation|compare)_/.test(name)) return (v) => v;
     if (name === '__remill_undefined_64') return () => 0n;
     if (/^__remill_undefined_/.test(name)) return () => 0;
+    if (name === '__remill_error') return (_, pc, mem) => {
+      if (suppressRemillError) {
+        suppressRemillError = false;
+        pendingJump = BigInt.asUintN(64, pc);
+        return mem;
+      }
+      throw new Error(`unsupported: __remill_error (${pc?.toString(16)})`);
+    };
     if (/^__remill_(barrier|atomic)_/.test(name)) return (mem) => mem;
     return (s, pc) => { throw new Error(`unsupported: ${name} (${pc?.toString(16)})`); };
   }

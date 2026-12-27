@@ -138,8 +138,15 @@
       the fly and with optional precompilation for faster startup times. A subset of the linux system calls is supported
       including file I/O, process management. Some apps will work with the minimal set of syscalls while others may crash.</p>
     
-      <p>The current example demonstrates the use of this project to run the alpine linux container the contains a minimal linux system, with <code>fastfetch</code> and <code>lua</code>.</p>
-  </header>
+      <p>The following example allows you to select from exported container images and run them in the browser.
+         Currently, we have the following disks available: <b>Alpine Linux</b>, <b>Busybox</b>. The alpine images comes with <b>fastfetch</b> and <b>lua5.5</b> pre-installed.
+         The images are built using a custom tool that splits the oci image into a disk file and a manifest file and then builds the final disk image with precompilation support. 
+         Because disk can become large the runtime dynamically loads the required parts of the image when needed. Currently the runtime does not support
+      </p>  
+
+      
+    
+    </header>
 
   <main id="terminal-container">
     <div class="controls">

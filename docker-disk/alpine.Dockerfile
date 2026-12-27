@@ -1,2 +1,2 @@
 FROM alpine:latest
-RUN apk add --no-cache fastfetch lua
+RUN apk add --no-cache fastfetch lua vim nano

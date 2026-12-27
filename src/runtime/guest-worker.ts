@@ -5,7 +5,7 @@ const PRECOMPILED_BASES_CAPACITY = 4 << 20;
 
 self.onmessage = ({ data }) => {
   const { segments, entry, phdr, argv, env, imageId, ctrl, code, stdinBuffer,
-    snapshot, filesystemBuffer, disk } = data;
+    snapshot, filesystemBuffer, processTableBuffer, disk } = data;
   const fileHeaderSize = 16;
   let fileResponse;
   // Ask the page to lift and compile, and sleep until it has.
@@ -67,10 +67,14 @@ self.onmessage = ({ data }) => {
   };
   try {
     const status = createGuest(segments, translate, out, phdr, argv, stdinBuffer, env, {
-          fork, filesystemBuffer, loadFile, onMapFile, diskManifest: disk, initialImageId: imageId,
+          fork, filesystemBuffer, processTableBuffer, loadFile, onMapFile,
+          diskManifest: disk, initialImageId: imageId,
           vforkSignal: data.vforkSignal ?? null,
           precompiledBases: data.precompiledBases,
-          onExec: (application) => self.postMessage({ type: 'executing', application }),
+          onExec: (application, info) =>
+            self.postMessage({ type: 'executing', application, info }),
+          onProcessChange: (info) =>
+            self.postMessage({ type: 'process-info', info }),
         }).run(entry, snapshot);
     self.postMessage({ type: 'exit', status });
   } catch (e) {

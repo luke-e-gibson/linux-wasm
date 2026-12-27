@@ -22,6 +22,7 @@ type DirectoryNode = Timestamps & {
   type: 'directory';
   mode: number;
   data: null;
+  readonly?: boolean;
 };
 
 type FileNode = Timestamps & {
@@ -38,6 +39,7 @@ type FileNode = Timestamps & {
   } | null;
   size?: number;
   loaded: boolean;
+  readonly?: boolean;
   precompiledBases?: Array<[string, number]>;
 };
 
@@ -51,6 +53,7 @@ type DeviceNode = Timestamps & {
   device: 'null' | 'zero';
   mode: number;
   data: null;
+  readonly?: boolean;
 };
 
 type SymlinkNode = Timestamps & {
@@ -59,6 +62,7 @@ type SymlinkNode = Timestamps & {
   target: string;
   mode: number;
   data: Uint8Array;
+  readonly?: boolean;
 };
 
 export type FilesystemNode = DirectoryNode | FileNode | DeviceNode | SymlinkNode;

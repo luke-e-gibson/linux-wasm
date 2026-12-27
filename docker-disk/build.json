@@ -1,28 +1,78 @@
 {
     "package": "docker-image",
-    "dependsOn": ["precache"],
+    "dependsOn": [
+        "precache"
+    ],
     "build": [
         {
-            "type": "cmd",
-            "cmd": "docker buildx build -f image.Dockerfile --output type=oci,dest=out/image.tar ."
+            "type": "sub-build",
+            "sub-package": "alpine-disk",
+            "build": [
+                {
+                    "type": "cmd",
+                    "cmd": "docker buildx build -f alpine.Dockerfile --output type=oci,dest=out/alpine/image.tar ."
+                },
+                {
+                    "type": "cmd",
+                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs out/alpine/image.tar --force"
+                },
+                {
+                    "type": "cmd",
+                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/alpine/image"
+                },
+                {
+                    "type": "cmd",
+                    "cmd": "node ${ROOT}/scripts/build-disk.mjs docker-disk/out/alpine/image --output public/alpine.disk"
+                }
+            ]
         },
         {
-            "type": "cmd",
-            "cmd": "node ${ROOT}/scripts/unpack-oci.mjs . --force"
-        },
-        {
-            "type": "cmd",
-            "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake"
-        },
-        {
-            "type": "cmd",
-            "cmd": "node ${ROOT}/scripts/build-disk.mjs"
+            "type": "sub-build",
+            "sub-package": "debian-disk",
+            "build": [
+                {
+                    "type": "cmd",
+                    "cmd": "docker buildx build -f debian.Dockerfile --output type=oci,dest=out/debian/image.tar ."
+                },
+                {
+                    "type": "cmd",
+                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs out/debian/image.tar --force"
+                },
+                {
+                    "type": "cmd",
+                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/debian/image"
+                },
+                {
+                    "type": "cmd",
+                    "cmd": "node ${ROOT}/scripts/build-disk.mjs docker-disk/out/debian/image --output public/debian.disk"
+                }
+            ]
         }
     ],
     "artifacts": [
-        { "file": "out/image.tar" },
-        { "file": "out/image" },
-        { "file": "out/precache/precache.json" },
-        { "file": "public/disk.disk" }
+        {
+            "file": "out/alpine/image.tar"
+        },
+        {
+            "file": "out/alpine/image"
+        },
+        {
+            "file": "out/alpine/precache/precache.json"
+        },
+        {
+            "file": "out/alpine/alpine.disk"
+        },
+        {
+            "file": "out/debian/image.tar"
+        },
+        {
+            "file": "out/debian/image"
+        },
+        {
+            "file": "out/debian/precache/precache.json"
+        },
+        {
+            "file": "public/debian.disk"
+        }
     ]
 }

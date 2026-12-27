@@ -224,43 +224,74 @@ function loadPackage(root, dir) {
     }
     seenDeps.add(dep);
   }
-  const artifacts = Array.isArray(config.artifacts) ? config.artifacts : [];
-  const steps = config.build.map((step, index) => {
-    if (!step || typeof step !== 'object' || Array.isArray(step)) {
-      throw new CliError(`${configPath}: build[${index}] must be an object`);
+  const artifactFilesOf = (rawArtifacts, where) => {
+    if (rawArtifacts === undefined) return [];
+    if (!Array.isArray(rawArtifacts)) {
+      throw new CliError(`${configPath}: ${where} must be an array`);
     }
-    if (typeof step.type !== 'string') {
-      throw new CliError(`${configPath}: build[${index}].type is required`);
-    }
-    if (step.type === 'copy' && (typeof step.src !== 'string' || typeof step.dest !== 'string')) {
-      throw new CliError(`${configPath}: build[${index}] copy requires "src" and "dest"`);
-    }
-    if (step.type === 'cmd' && typeof step.cmd !== 'string') {
-      throw new CliError(`${configPath}: build[${index}] cmd requires "cmd"`);
-    }
-    if (step.type === 'Dockerfile') {
-      const tags = step.tags ?? step.tag;
-      if (tags !== undefined && typeof tags !== 'string' &&
-          !(Array.isArray(tags) && tags.every((tag) => typeof tag === 'string'))) {
-        throw new CliError(`${configPath}: build[${index}] tags must be a string or array`);
+    return rawArtifacts.map((artifact, index) => {
+      const file = typeof artifact === 'string' ? artifact : artifact?.file;
+      if (typeof file !== 'string' || !file) {
+        throw new CliError(`${configPath}: ${where}[${index}].file is required`);
       }
-      if (step.output !== undefined && step.output !== null && typeof step.output !== 'string') {
-        throw new CliError(`${configPath}: build[${index}] output must be a string or null`);
-      }
-    }
-    if (step.type !== 'Dockerfile' && step.type !== 'copy' && step.type !== 'cmd') {
-      throw new CliError(`${configPath}: build[${index}] has unsupported type "${step.type}"`);
-    }
-    return { ...step, index };
-  });
+      return file;
+    });
+  };
 
-  const artifactFiles = artifacts.map((artifact, index) => {
-    const file = typeof artifact === 'string' ? artifact : artifact?.file;
-    if (typeof file !== 'string' || !file) {
-      throw new CliError(`${configPath}: artifacts[${index}].file is required`);
+  const normalizeSteps = (rawSteps, where) => {
+    if (!Array.isArray(rawSteps)) {
+      throw new CliError(`${configPath}: ${where} must be an array`);
     }
-    return file;
-  });
+    return rawSteps.map((step, index) => {
+      const at = `${where}[${index}]`;
+      if (!step || typeof step !== 'object' || Array.isArray(step)) {
+        throw new CliError(`${configPath}: ${at} must be an object`);
+      }
+      if (typeof step.type !== 'string') {
+        throw new CliError(`${configPath}: ${at}.type is required`);
+      }
+      if (step.type === 'sub-build') {
+        const subPackage = step['sub-package'] ?? step.subPackage;
+        if (typeof subPackage !== 'string' || !subPackage.trim()) {
+          throw new CliError(`${configPath}: ${at} sub-build requires "sub-package"`);
+        }
+        if (!Array.isArray(step.build)) {
+          throw new CliError(`${configPath}: ${at} sub-build requires "build"`);
+        }
+        return {
+          ...step,
+          subPackage: subPackage.trim(),
+          steps: normalizeSteps(step.build, `${at}.build`),
+          artifactFiles: artifactFilesOf(step.artifacts, `${at}.artifacts`),
+          index,
+        };
+      }
+      if (step.type === 'copy' && (typeof step.src !== 'string' || typeof step.dest !== 'string')) {
+        throw new CliError(`${configPath}: ${at} copy requires "src" and "dest"`);
+      }
+      if (step.type === 'cmd' && typeof step.cmd !== 'string') {
+        throw new CliError(`${configPath}: ${at} cmd requires "cmd"`);
+      }
+      if (step.type === 'Dockerfile') {
+        const tags = step.tags ?? step.tag;
+        if (tags !== undefined && typeof tags !== 'string' &&
+            !(Array.isArray(tags) && tags.every((tag) => typeof tag === 'string'))) {
+          throw new CliError(`${configPath}: ${at} tags must be a string or array`);
+        }
+        if (step.output !== undefined && step.output !== null && typeof step.output !== 'string') {
+          throw new CliError(`${configPath}: ${at} output must be a string or null`);
+        }
+      }
+      if (step.type !== 'Dockerfile' && step.type !== 'copy' && step.type !== 'cmd') {
+        throw new CliError(`${configPath}: ${at} has unsupported type "${step.type}"`);
+      }
+      return { ...step, index };
+    });
+  };
+
+  const artifacts = Array.isArray(config.artifacts) ? config.artifacts : [];
+  const artifactFiles = artifactFilesOf(artifacts, 'artifacts');
+  const steps = normalizeSteps(config.build, 'build');
 
   return { name, dir, configPath, steps, artifactFiles, dependsOn };
 }
@@ -631,19 +662,25 @@ function collectInputFiles(root, pkg, vars, steps, artifacts, opts) {
   for (const artifact of artifacts) {
     for (const candidate of artifact.candidates) excludedPaths.add(resolve(candidate));
   }
-  for (const step of steps) {
-    if (step.type === 'Dockerfile') {
-      if (step.output !== null && step.output !== false) {
-        const output = interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`);
-        excludedPaths.add(resolve(pkg.dir, output));
+  const collectOutputExclusions = (stepList, stepVars) => {
+    for (const step of stepList) {
+      const vars = step.vars ?? stepVars;
+      if (step.type === 'Dockerfile') {
+        if (step.output !== null && step.output !== false) {
+          const output = interpolate(step.output ?? 'out', vars, `${pkg.name} Dockerfile output`);
+          excludedPaths.add(resolve(pkg.dir, output));
+        }
+      } else if (step.type === 'copy') {
+        const destExpanded = interpolate(step.dest, vars, `${pkg.name} copy dest`);
+        excludedPaths.add(isAbsolute(destExpanded)
+          ? resolve(destExpanded)
+          : resolve(pkg.dir, destExpanded));
+      } else if (step.type === 'sub-build' && Array.isArray(step.steps)) {
+        collectOutputExclusions(step.steps, vars);
       }
-    } else if (step.type === 'copy') {
-      const destExpanded = interpolate(step.dest, vars, `${pkg.name} copy dest`);
-      excludedPaths.add(isAbsolute(destExpanded)
-        ? resolve(destExpanded)
-        : resolve(pkg.dir, destExpanded));
     }
-  }
+  };
+  collectOutputExclusions(steps, vars);
   const excluded = [...excludedPaths];
   const isExcluded = (absPath) => {
     const resolved = resolve(absPath);
@@ -758,10 +795,14 @@ function diffDependencies(lockDeps, currentDeps) {
 function stepName(step) {
   if (step.type === 'Dockerfile') return 'docker build';
   if (step.type === 'copy') return 'copy';
+  if (step.type === 'sub-build') return `sub-build ${step.subPackage}`;
   return 'cmd';
 }
 
 function stepLabel(step, pkg, vars, root) {
+  if (step.type === 'sub-build') {
+    return `Sub-build ${step.subPackage}`;
+  }
   if (step.type === 'Dockerfile') {
     return `Docker build ${displayPath(root, pkg.dir)}`;
   }
@@ -787,6 +828,9 @@ function stepLabel(step, pkg, vars, root) {
 }
 
 function describeStep(step, pkg, vars, root) {
+  if (step.type === 'sub-build') {
+    return `sub-build ${step.subPackage}`;
+  }
   if (step.type === 'Dockerfile') {
     const context = interpolate(step.context ?? '.', vars, `${pkg.name} Dockerfile context`);
     const args = step.args && typeof step.args === 'object' ? step.args : {};
@@ -818,6 +862,66 @@ function describeStep(step, pkg, vars, root) {
   return `cmd: ${interpolate(step.cmd, vars, `${pkg.name} cmd`)}`;
 }
 
+function planSteps(pkg, rawSteps, vars, root, scope = []) {
+  return rawSteps.map((step) => {
+    const isSubBuild = step.type === 'sub-build';
+    const stepVars = isSubBuild ? {
+      ...vars,
+      PACKAGE: step.subPackage,
+      PARENT_PACKAGE: vars.PACKAGE,
+      SUB_PACKAGE: step.subPackage,
+      SUBPACKAGE: step.subPackage,
+    } : vars;
+    let conditionPassed;
+    try {
+      conditionPassed = evaluateCondition(step.condition, stepVars);
+    } catch (error) {
+      throw new CliError(`${pkg.configPath}: ${error.message}`);
+    }
+    let planned;
+    try {
+      planned = {
+        ...step,
+        vars: stepVars,
+        scope,
+        conditionPassed,
+        name: stepName(step),
+        label: stepLabel(step, pkg, stepVars, root),
+        description: describeStep(step, pkg, stepVars, root),
+      };
+    } catch (error) {
+      throw new CliError(`${pkg.configPath}: ${error.message}`);
+    }
+    if (isSubBuild) {
+      planned.steps = planSteps(pkg, step.steps, stepVars, root, [...scope, step.subPackage]);
+    }
+    return planned;
+  });
+}
+
+function flattenActiveSteps(steps, parentActive = true) {
+  const active = [];
+  for (const step of steps) {
+    if (!parentActive || !step.conditionPassed) continue;
+    if (step.type === 'sub-build') {
+      active.push(...flattenActiveSteps(step.steps, true));
+    } else {
+      active.push(step);
+    }
+  }
+  return active;
+}
+
+function collectStepArtifacts(steps, out) {
+  for (const step of steps) {
+    for (const artifactFile of step.artifactFiles ?? []) {
+      out.push({ spec: artifactFile, vars: step.vars });
+    }
+    if (step.type === 'sub-build') collectStepArtifacts(step.steps, out);
+  }
+  return out;
+}
+
 function planPackage(root, pkg, opts, dependencyPlans = []) {
   const vars = {
     precache: false,
@@ -827,22 +931,21 @@ function planPackage(root, pkg, opts, dependencyPlans = []) {
     PACKAGE: pkg.name,
     PKG_DIR: pkg.dir,
   };
-  let steps;
-  try {
-    steps = pkg.steps.map((step) => {
-      const conditionPassed = evaluateCondition(step.condition, vars);
-      return {
-        ...step,
-        conditionPassed,
-        name: stepName(step),
-        label: stepLabel(step, pkg, vars, root),
-        description: describeStep(step, pkg, vars, root),
-      };
-    });
-  } catch (error) {
-    throw new CliError(`${pkg.configPath}: ${error.message}`);
+  const steps = planSteps(pkg, pkg.steps, vars, root);
+  const artifactSpecs = [
+    ...pkg.artifactFiles.map((spec) => ({ spec, vars })),
+    ...collectStepArtifacts(steps, []),
+  ];
+  const artifacts = [];
+  const seenArtifacts = new Set();
+  for (const item of artifactSpecs) {
+    const artifact = resolveArtifact(root, pkg, item.spec, item.vars);
+    const key = artifact.candidates.join('\0');
+    if (seenArtifacts.has(key)) continue;
+    seenArtifacts.add(key);
+    artifacts.push(artifact);
   }
-  const artifacts = pkg.artifactFiles.map((spec) => resolveArtifact(root, pkg, spec, vars));
+  const activeSteps = flattenActiveSteps(steps);
   const missing = artifacts.filter((artifact) => !artifact.present);
   const dependencySnapshots = {};
   for (const dependencyPlan of dependencyPlans) {
@@ -892,7 +995,7 @@ function planPackage(root, pkg, opts, dependencyPlans = []) {
     pkg,
     vars,
     steps,
-    activeSteps: steps.filter((step) => step.conditionPassed),
+    activeSteps,
     artifacts,
     missing,
     snapshot,
@@ -1151,7 +1254,8 @@ function copyDirectory(src, dest) {
 }
 
 function executeCopy(plan, step, root) {
-  const { pkg, vars } = plan;
+  const { pkg } = plan;
+  const vars = step.vars ?? plan.vars;
   const src = resolve(pkg.dir, interpolate(step.src, vars, `${pkg.name} copy src`));
   if (!existsSync(src)) {
     throw new Error(`copy source not found: ${displayPath(root, src)}`);
@@ -1216,7 +1320,8 @@ function runProcess(command, args, options) {
 }
 
 async function executeDocker(plan, step, root, opts, progress) {
-  const { pkg, vars } = plan;
+  const { pkg } = plan;
+  const vars = step.vars ?? plan.vars;
   const context = resolve(pkg.dir, interpolate(step.context ?? '.', vars, `${pkg.name} Dockerfile context`));
   const args = ['build'];
   const dockerfile = resolve(pkg.dir, interpolate(step.dockerfile ?? 'Dockerfile', vars, `${pkg.name} Dockerfile`));
@@ -1240,9 +1345,15 @@ async function executeDocker(plan, step, root, opts, progress) {
     args.push('--output', output);
   }
   args.push(context);
+  const dockerEnv = { ...process.env, ROOT: root, PACKAGE: vars.PACKAGE ?? pkg.name };
+  if (vars.SUB_PACKAGE !== undefined) {
+    dockerEnv.SUB_PACKAGE = String(vars.SUB_PACKAGE);
+    dockerEnv.SUBPACKAGE = String(vars.SUB_PACKAGE);
+  }
+  if (vars.PARENT_PACKAGE !== undefined) dockerEnv.PARENT_PACKAGE = String(vars.PARENT_PACKAGE);
   await runProcess('docker', args, {
     cwd: pkg.dir,
-    env: { ...process.env, ROOT: root, PACKAGE: pkg.name },
+    env: dockerEnv,
     verbose: opts.verbose,
     progress,
     onOutput: (chunk) => progress?.pushOutput(chunk),
@@ -1250,6 +1361,13 @@ async function executeDocker(plan, step, root, opts, progress) {
 }
 
 async function executeStep(plan, step, root, opts, progress) {
+  if (step.type === 'sub-build') {
+    if (!step.conditionPassed) return;
+    for (const child of step.steps) {
+      if (child.conditionPassed) await executeStep(plan, child, root, opts, progress);
+    }
+    return;
+  }
   if (step.type === 'Dockerfile') {
     await executeDocker(plan, step, root, opts, progress);
     return;
@@ -1259,9 +1377,10 @@ async function executeStep(plan, step, root, opts, progress) {
     return;
   }
   if (step.type === 'cmd') {
-    const command = interpolate(step.cmd, plan.vars, `${plan.pkg.name} cmd`);
+    const stepVars = step.vars ?? plan.vars;
+    const command = interpolate(step.cmd, stepVars, `${plan.pkg.name} cmd`);
     const cwdExpanded = step.cwd
-      ? interpolate(step.cwd, plan.vars, `${plan.pkg.name} cmd cwd`)
+      ? interpolate(step.cwd, stepVars, `${plan.pkg.name} cmd cwd`)
       : '.';
     const cwd = isAbsolute(cwdExpanded)
       ? resolve(cwdExpanded)
@@ -1269,9 +1388,16 @@ async function executeStep(plan, step, root, opts, progress) {
     const env = {
       ...process.env,
       ROOT: root,
-      PACKAGE: plan.pkg.name,
-      PRECACHE: String(Boolean(plan.vars.precache)),
+      PACKAGE: String(stepVars.PACKAGE ?? plan.pkg.name),
+      PRECACHE: String(Boolean(stepVars.precache)),
     };
+    if (stepVars.SUB_PACKAGE !== undefined) {
+      env.SUB_PACKAGE = String(stepVars.SUB_PACKAGE);
+      env.SUBPACKAGE = String(stepVars.SUB_PACKAGE);
+    }
+    if (stepVars.PARENT_PACKAGE !== undefined) {
+      env.PARENT_PACKAGE = String(stepVars.PARENT_PACKAGE);
+    }
     for (const [key, value] of Object.entries(opts.defines)) {
       env[key] = String(value);
     }
@@ -1299,7 +1425,11 @@ function printList(plans, root) {
     const missing = plan.missing.length
       ? ` missing: ${plan.missing.map((artifact) => artifact.display).join(', ')}`
       : '';
-    const active = plan.activeSteps.map((step) => step.name).join(', ') || 'no steps';
+    const active = plan.activeSteps
+      .map((step) => (step.scope?.length
+        ? `${step.scope.join('/')}:${step.name}`
+        : step.name))
+      .join(', ') || 'no steps';
     const deps = plan.pkg.dependsOn.length
       ? `  deps: ${plan.pkg.dependsOn.join(', ')}`
       : '';
@@ -1342,6 +1472,15 @@ function cleanPackages(plans, opts) {
   }
 }
 
+function printPlannedStep(step, indent = '  ', parentActive = true) {
+  const active = parentActive && step.conditionPassed;
+  const suffix = active ? '' : '  [skipped: condition not met]';
+  console.log(`${indent}- ${step.description}${suffix}`);
+  if (step.type === 'sub-build') {
+    for (const child of step.steps) printPlannedStep(child, `${indent}  `, active);
+  }
+}
+
 function printDryRun(plans, root) {
   console.log(`Dry run (root: ${root}):`);
   for (const plan of plans) {
@@ -1355,11 +1494,7 @@ function printDryRun(plans, root) {
     }
     console.log(`\n${name}${deps}: build required (${plan.reason})`);
     for (const step of plan.steps) {
-      if (step.conditionPassed) {
-        console.log(`  - ${step.description}`);
-      } else {
-        console.log(`  - ${step.description}  [skipped: condition not met]`);
-      }
+      printPlannedStep(step);
     }
   }
 }
@@ -1420,10 +1555,11 @@ async function main() {
       planTasks.push({ plan, step: null, label: `${plan.pkg.name} · no active steps` });
     } else {
       for (const step of plan.activeSteps) {
+        const scope = step.scope?.length ? `${step.scope.join(' · ')} · ` : '';
         planTasks.push({
           plan,
           step,
-          label: `${plan.pkg.name} · ${step.label}`,
+          label: `${plan.pkg.name} · ${scope}${step.label}`,
         });
       }
     }

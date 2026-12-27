@@ -2044,7 +2044,7 @@ static Options parseArgs(int argc, char **argv) {
     }
   }
   const fs::path cwd = absoluteNormalized(fs::current_path());
-  if (!rootfs) rootfs = cwd / "docker-disk" / "out" / "image";
+  if (!rootfs) rootfs = cwd / "docker-disk" / "out" / "debian" / "image";
   if (!outputDir) outputDir = rootfs->parent_path() / "precache";
   if (!assetsDir) {
     const char *envAssets = std::getenv("PRECACHE_ASSETS");

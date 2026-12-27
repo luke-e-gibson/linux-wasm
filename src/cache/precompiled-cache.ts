@@ -43,6 +43,199 @@ async function sha256(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function readU32(bytes, start) {
+  let value = 0;
+  let shift = 0;
+  let offset = start;
+  while (true) {
+    if (offset >= bytes.length || shift > 35) throw new Error('invalid WebAssembly leb128');
+    const byte = bytes[offset++];
+    value |= (byte & 0x7f) << shift;
+    if (!(byte & 0x80)) return [value >>> 0, offset];
+    shift += 7;
+  }
+}
+
+function encodeU32(out, value) {
+  let remaining = value >>> 0;
+  do {
+    let byte = remaining & 0x7f;
+    remaining >>>= 7;
+    if (remaining) byte |= 0x80;
+    out.push(byte);
+  } while (remaining);
+}
+
+function readS32(bytes, start) {
+  let value = 0;
+  let shift = 0;
+  let offset = start;
+  let byte;
+  do {
+    if (offset >= bytes.length || shift > 35) throw new Error('invalid WebAssembly leb128');
+    byte = bytes[offset++];
+    value |= (byte & 0x7f) << shift;
+    shift += 7;
+  } while (byte & 0x80);
+  if (shift < 32 && (byte & 0x40)) value |= (~0 << shift);
+  return [value | 0, offset];
+}
+
+function encodeS32(out, value) {
+  let remaining = value | 0;
+  while (true) {
+    let byte = remaining & 0x7f;
+    remaining >>= 7;
+    const done = (remaining === 0 && (byte & 0x40) === 0) ||
+      (remaining === -1 && (byte & 0x40) !== 0);
+    if (!done) byte |= 0x80;
+    out.push(byte);
+    if (done) break;
+  }
+}
+
+function appendBytes(out, bytes) {
+  for (let i = 0; i < bytes.length; i++) out.push(bytes[i]);
+}
+
+function rewriteImportMemoryMin(payload, minPages) {
+  const out = [];
+  let [count, pos] = readU32(payload, 0);
+  encodeU32(out, count);
+  let changed = false;
+  for (let index = 0; index < count; index++) {
+    for (let part = 0; part < 2; part++) {
+      const start = pos;
+      const [length, next] = readU32(payload, pos);
+      pos = next + length;
+      if (pos > payload.length) throw new Error('truncated WebAssembly import');
+      appendBytes(out, payload.subarray(start, pos));
+    }
+    if (pos >= payload.length) throw new Error('truncated WebAssembly import');
+    const kind = payload[pos];
+    if (kind === 2) {
+      out.push(kind);
+      pos++;
+      let [flags, next] = readU32(payload, pos);
+      pos = next;
+      encodeU32(out, flags);
+      const [oldMin, afterMin] = readU32(payload, pos);
+      pos = afterMin;
+      changed ||= oldMin !== minPages;
+      encodeU32(out, minPages);
+      if (flags & 1) {
+        const [max, afterMax] = readU32(payload, pos);
+        pos = afterMax;
+        encodeU32(out, max);
+      }
+      continue;
+    }
+    const kindStart = pos;
+    pos++;
+    if (kind === 0) {
+      [, pos] = readU32(payload, pos);
+    } else if (kind === 1) {
+      pos++; // element type
+      let flags;
+      [flags, pos] = readU32(payload, pos);
+      [, pos] = readU32(payload, pos);
+      if (flags & 1) [, pos] = readU32(payload, pos);
+    } else if (kind === 3) {
+      pos += 2; // value type + mutability
+    } else if (kind === 4) {
+      pos++; // attribute
+      [, pos] = readU32(payload, pos);
+    } else {
+      throw new Error(`unsupported WebAssembly import kind ${kind}`);
+    }
+    appendBytes(out, payload.subarray(kindStart, pos));
+  }
+  if (pos !== payload.length) throw new Error('trailing bytes in WebAssembly import section');
+  return changed ? Uint8Array.from(out) : null;
+}
+
+function rewriteStackGlobals(payload, oldBase, delta) {
+  const out = [];
+  let [count, pos] = readU32(payload, 0);
+  encodeU32(out, count);
+  let changed = false;
+  const upper = oldBase + 0x10000;
+  for (let index = 0; index < count; index++) {
+    const start = pos;
+    if (pos + 2 >= payload.length) throw new Error('truncated WebAssembly global');
+    const valueType = payload[pos++];
+    const mutability = payload[pos++];
+    const opcode = payload[pos++];
+    if (opcode !== 0x41) throw new Error('unsupported WebAssembly global initializer');
+    const [value, afterValue] = readS32(payload, pos);
+    if (payload[afterValue] !== 0x0b) throw new Error('invalid WebAssembly global initializer');
+    pos = afterValue + 1;
+    const unsigned = value >>> 0;
+    if (valueType === 0x7f && unsigned >= oldBase && unsigned < upper) {
+      out.push(valueType, mutability, 0x41);
+      encodeS32(out, (unsigned + delta) | 0);
+      out.push(0x0b);
+      changed = true;
+    } else {
+      appendBytes(out, payload.subarray(start, pos));
+    }
+  }
+  if (pos !== payload.length) throw new Error('trailing bytes in WebAssembly global section');
+  return changed ? Uint8Array.from(out) : null;
+}
+
+/**
+ * Repoint a precompiled module's stack pointer and imported-memory minimum at
+ * a different 64 KiB runtime memory slot. Precompiled bundles are built with
+ * their own slot starting at 64 KiB; when several binaries are loaded in one
+ * process their slots must not collide, so each is rebased on first use.
+ */
+export function rebasePrecompiledModule(input, oldBase, newBase) {
+  if (!Number.isSafeInteger(oldBase) || !Number.isSafeInteger(newBase) ||
+      oldBase < MEMORY_PAGE_SIZE || newBase < MEMORY_PAGE_SIZE ||
+      oldBase % MEMORY_PAGE_SIZE !== 0 || newBase % MEMORY_PAGE_SIZE !== 0 ||
+      oldBase + MEMORY_PAGE_SIZE > 0x100000000 ||
+      newBase + MEMORY_PAGE_SIZE > 0x100000000) {
+    throw new Error('invalid precompiled module memory base');
+  }
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (oldBase === newBase) return bytes;
+  if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 97 || bytes[2] !== 115 ||
+      bytes[3] !== 109) {
+    throw new Error('invalid WebAssembly module');
+  }
+  const sections = [];
+  let offset = 8;
+  while (offset < bytes.length) {
+    const id = bytes[offset++];
+    const [size, payloadStart] = readU32(bytes, offset);
+    const end = payloadStart + size;
+    if (end > bytes.length) throw new Error('truncated WebAssembly module');
+    sections.push({ id, payload: bytes.subarray(payloadStart, end) });
+    offset = end;
+  }
+  const delta = newBase - oldBase;
+  let changed = false;
+  for (const section of sections) {
+    let replacement = null;
+    if (section.id === 2) replacement = rewriteImportMemoryMin(section.payload, 1);
+    else if (section.id === 6) replacement = rewriteStackGlobals(section.payload, oldBase, delta);
+    if (replacement) {
+      section.payload = replacement;
+      changed = true;
+    }
+  }
+  if (!changed) return bytes;
+  const out = [];
+  appendBytes(out, bytes.subarray(0, 8));
+  for (const section of sections) {
+    out.push(section.id);
+    encodeU32(out, section.payload.length);
+    appendBytes(out, section.payload);
+  }
+  return Uint8Array.from(out);
+}
+
 export function parsePrecompiledBundle(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (bytes.length < HEADER_SIZE || !MAGIC.every((byte, index) => bytes[index] === byte))

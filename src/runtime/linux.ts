@@ -34,7 +34,7 @@ export type LoadPlan = {
   interpBias: bigint;
 };
 
-export const DYNAMIC_BASE = 0x100000000n;
+export const DYNAMIC_BASE = 0x05000000n;
 const PAGE = 0x1000n;
 
 function alignUp(value: bigint, alignment: bigint): bigint {

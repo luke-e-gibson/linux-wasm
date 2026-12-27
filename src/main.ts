@@ -86,7 +86,7 @@ async function start() {
 
   // Fetch the .disk index first (it sits at the front of the file); the
   // executable's chunks and precache are range-fetched from the same file.
-  const isLocalhost = window.location.hostname === "localhost";
+  const isLocalhost = window.location.hostname === "locaalhost";
   const diskUrl = isLocalhost ? "/disk.disk" : "https://8k6qmk1i8y.ufs.sh/f/PyQZpZzNJLsUzcHSuQCwuERd8pP4L5kW3hlgHarfBbJcIUxV";
   const disk = await fetchDiskIndex(diskUrl);
 

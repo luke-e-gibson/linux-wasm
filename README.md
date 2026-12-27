@@ -151,6 +151,14 @@ is selected, and changing a dependency's inputs also rebuilds its dependents.
 For example, `irc` depends on `remill` because its Dockerfile starts from the
 `remill-wasm-build` image produced by the `remill` package.
 
+A build step can also be a `"type": "sub-build"` group with a `"sub-package"`
+name and its own nested `"build"` array (and optional `"artifacts"` and
+`"condition"`). Nested steps run in order with `PACKAGE` set to the sub-package
+name, and `${SUB_PACKAGE}`, `${PARENT_PACKAGE}`, and `${PACKAGE}` are available
+for interpolation. The Docker image package uses two sub-builds to build both
+the Alpine and Debian disk images; the Debian image is written to the active
+`public/disk.disk` artifact.
+
 A package is skipped only when:
 
 - every declared artifact exists, and
@@ -215,8 +223,8 @@ pnpm precache:disk
 pnpm build:disk
 ```
 
-`precache:disk` defaults to `docker-disk/out/image`, writes bundles and
-`precache.json` to `docker-disk/out/precache`, and uses all logical CPU cores
+`precache:disk` defaults to `docker-disk/out/debian/image`, writes bundles and
+`precache.json` to `docker-disk/out/debian/precache`, and uses all logical CPU cores
 with one shared worker pool. Use `-j <threads>`, `-o <dir>`, `--only <path>`,
 or `--dry-run` to control it. `build-disk` automatically picks up a sibling
 `precache/precache.json` (or pass `--precache-dir <dir>`); use
@@ -231,10 +239,10 @@ Windows, mount the repository at `/work`):
 
 ```powershell
 docker build -t precache-bake native/precache
-docker run --rm -v "${PWD}:/work" -w /work precache-bake
+docker run --rm -v "${PWD}:/work" -w /work precache-bake docker-disk/out/debian/image
 # or, through the package build tool:
 pnpm build:native precache
-docker run --rm -v "${PWD}:/work" -w /work precache-bake --only usr/bin
+docker run --rm -v "${PWD}:/work" -w /work precache-bake docker-disk/out/debian/image --only usr/bin
 ```
 
 It accepts the same options (`-o`, `-j`, `--only`, `--dry-run`, `--strict`)

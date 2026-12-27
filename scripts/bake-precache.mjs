@@ -100,7 +100,7 @@ function parseArgs(args) {
       rootfs = resolve(arg);
     }
   }
-  rootfs ??= join(root, 'docker-disk', 'out', 'image');
+  rootfs ??= join(root, 'docker-disk', 'out', 'debian', 'image');
   outputDir ??= join(dirname(rootfs), 'precache');
   return { rootfs, outputDir, jobs: jobs ?? defaultJobs(), dryRun, strict, only };
 }

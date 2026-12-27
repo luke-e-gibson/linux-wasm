@@ -1,6 +1,6 @@
 {
     "type": "oci-image-builder",
     "oci": {
-        "path": "out/image.tar"
+        "path": "out/debian/image.tar"
     }
 }

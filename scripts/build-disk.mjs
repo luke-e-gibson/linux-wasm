@@ -12,7 +12,7 @@
 // range-requests chunks of the files the guest actually uses.
 //
 // Source: the unpacked rootfs folder from scripts/unpack-oci.mjs
-// (default docker-disk/out/image, or the positional argument).
+// (default docker-disk/out/debian/image, or the positional argument).
 //
 // Usage:
 //   node scripts/build-disk.mjs [rootfs-dir] [options]
@@ -64,7 +64,7 @@ Options:
 
 Examples:
   node scripts/build-disk.mjs
-  node scripts/build-disk.mjs docker-disk/out/image --chunk-size 65536
+  node scripts/build-disk.mjs docker-disk/out/debian/image --chunk-size 65536
   pnpm unpack:oci && pnpm build:disk`;
 
 class CliError extends Error {}
@@ -430,7 +430,7 @@ function main() {
 
   const rootfsDir = opts.positional[0]
     ? resolve(opts.positional[0])
-    : join(SCRIPT_ROOT, 'docker-disk', 'out', 'image');
+    : join(SCRIPT_ROOT, 'docker-disk', 'out', 'debian', 'image');
   if (!existsSync(rootfsDir)) {
     throw new CliError(
       `rootfs folder does not exist: ${rootfsDir}\nRun pnpm unpack:oci first (or pass a rootfs folder).`,

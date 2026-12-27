@@ -5,8 +5,8 @@
 // "oci-image-builder" (for example docker-disk/docker-disk.json, whose
 // "oci.path" points at the image.tar written by docker buildx). Layers are
 // applied in manifest order -- honouring OCI whiteouts -- and extracted to a
-// directory next to the image archive (docker-disk/out/image.tar ->
-// docker-disk/out/image/{bin,etc,usr,...}).
+// directory next to the image archive (out/debian/image.tar ->
+// out/debian/image/{bin,etc,usr,...}).
 //
 // Usage:
 //   node scripts/unpack-oci.mjs [docker-disk-dir | docker-disk.json | image.tar] [options]

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { normalizePath, VirtualFilesystem } from '../src/runtime/filesystem.ts';
+import { resolveDiskPath, type DiskIndex } from '../src/runtime/disk.ts';
 
 test('normalizes relative paths against the working directory', () => {
   assert.equal(normalizePath('../bin/./ls', '/usr/local'), '/usr/bin/ls');
@@ -23,6 +24,29 @@ test('resolves symlinks carried by a disk and enumerates directories', () => {
   assert.equal(fs.get('/bin/echo').size, 3);
   assert.deepEqual(fs.children('/bin').map((entry) => entry.name), ['busybox', 'echo', 'sh']);
   assert.equal(fs.get('/bin/help'), null);
+});
+
+test('resolves disk paths through intermediate symlinks', () => {
+  const index: DiskIndex = {
+    type: 'disk', format: 1, source: '/debian.disk', chunkSize: 262144,
+    entries: {
+      'lib64': { type: 'symlink', target: 'usr/lib64' },
+      'usr': { type: 'directory', mode: 0o755 },
+      'usr/lib': { type: 'directory', mode: 0o755 },
+      'usr/lib64': { type: 'directory', mode: 0o755 },
+      'usr/lib/x86_64-linux-gnu': { type: 'directory', mode: 0o755 },
+      'usr/lib64/ld-linux-x86-64.so.2': {
+        type: 'symlink', target: '../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2',
+      },
+      'usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2': {
+        type: 'file', mode: 0o755, size: 1, chunks: [{ offset: 0, length: 1 }],
+      },
+    },
+  };
+  assert.equal(
+    resolveDiskPath(index, '/lib64/ld-linux-x86-64.so.2').path,
+    'usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2',
+  );
 });
 
 test('supports basic directory and rename operations with errno results', () => {

@@ -1,6 +1,6 @@
 {
     "disks": [
-        {"name": "Alpine Linux", "url": "/alpine.disk"},
-        {"name": "Debian", "url": "/debian.disk"}
+        {"name": "Alpine Linux (~123 MB)", "url": "/alpine.disk", "init": "/bin/sh"},
+        {"name": "Debian (~1.3 Gb)", "url": "/debian.disk", "init": "usr/bin/bash"}
     ]
 }

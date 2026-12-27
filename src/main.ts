@@ -84,7 +84,7 @@ async function start() {
   term.loadAddon(fitAddon);
   fitAddon.fit();
 
-  const disks: { name: string; url: string }[] = await fetch("/disks.json").then((res) => res.json()).then((data) => data.disks);
+  const disks: { name: string; url: string; init: string }[] = await fetch("/disks.json").then((res) => res.json()).then((data) => data.disks);
   const diskSelect = document.getElementById("disk-select") as HTMLSelectElement;
   diskSelect.innerHTML = disks.map((disk) => `<option value="${disk.url}">${disk.name}</option>`).join("");
 
@@ -105,7 +105,7 @@ async function start() {
     // completion work.
     const status = await runImage(
       disk,
-      "bin/sh",
+      disks.find((d) => d.url === diskUrl)?.init || "/bin/sh",
       (t) => term.write(t),
       ["sh", "-i"],
       (writeInput) => {

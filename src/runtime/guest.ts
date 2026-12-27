@@ -35,7 +35,8 @@ const PIPE_INO = 6;
 const O_NONBLOCK = 0x800;
 const O_CLOEXEC = 0x80000;
 const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 40n, 59n, 80n, 81n, 82n,
-  83n, 84n, 87n, 89n, 217n, 235n, 257n, 258n, 261n, 262n, 263n, 267n, 269n, 280n]);
+  83n, 84n, 87n, 89n, 137n, 217n, 235n, 257n, 258n, 261n, 262n, 263n, 267n, 269n,
+  280n, 332n]);
 const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
   r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
 
@@ -725,6 +726,44 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       store(address + offset + 8n, 8, BigInt(Math.trunc(nanoseconds ?? 0)));
     }
   };
+  const writeStatfs = (address) => {
+    const blockSize = 4096n;
+    const totalBlocks = BigInt(Math.max(1, Math.floor(SYSTEM_MEMORY_TOTAL_BYTES / 4096)));
+    const freeBlocks = BigInt(Math.max(0, Math.floor(SYSTEM_MEMORY_FREE_BYTES / 4096)));
+    const usedNodes = BigInt(filesystem.nodes.size);
+    const totalNodes = totalBlocks > usedNodes ? totalBlocks : usedNodes;
+    for (let offset = 0; offset < 120; offset += 8) store(address + BigInt(offset), 8, 0n);
+    store(address, 8, 0x01021994n); // TMPFS_MAGIC
+    store(address + 8n, 8, blockSize);
+    store(address + 16n, 8, totalBlocks);
+    store(address + 24n, 8, freeBlocks);
+    store(address + 32n, 8, freeBlocks);
+    store(address + 40n, 8, totalNodes);
+    store(address + 48n, 8, totalNodes - usedNodes);
+    store(address + 64n, 8, 255n); // f_namelen
+    store(address + 72n, 8, blockSize); // f_frsize
+  };
+  const writeStatx = (address, node) => {
+    const size = node.type === 'directory' ? 4096n
+      : BigInt(node.data?.length ?? (node.type === 'file' ? node.size ?? 0 : 0));
+    zeroBytes(address, 256);
+    store(address, 4, 0x7ffn); // STATX_BASIC_STATS
+    store(address + 4n, 4, 4096n); // stx_blksize
+    store(address + 16n, 4, 1n); // stx_nlink
+    store(address + 20n, 4, 0n); // stx_uid
+    store(address + 24n, 4, 0n); // stx_gid
+    store(address + 28n, 2, BigInt(node.mode & 0xffff));
+    store(address + 32n, 8, BigInt(node.ino));
+    store(address + 40n, 8, size);
+    store(address + 48n, 8, (size + 511n) / 512n);
+    const timestamp = (offset: bigint, seconds, nanoseconds) => {
+      store(address + offset, 8, BigInt(Math.trunc(seconds ?? 0)));
+      store(address + offset + 8n, 4, BigInt(Math.trunc(nanoseconds ?? 0)));
+    };
+    timestamp(64n, node.atimeSec, node.atimeNsec);
+    timestamp(96n, node.ctimeSec, node.ctimeNsec);
+    timestamp(112n, node.mtimeSec, node.mtimeNsec);
+  };
   const timestampNow = () => {
     const milliseconds = Date.now();
     const seconds = Math.floor(milliseconds / 1000);
@@ -1071,7 +1110,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     const nr = get('rax');
     const descriptor = current.fds.get(signed32(get('rdi')));
     const filesystemAccess = FILESYSTEM_SYSCALLS.has(nr) ||
-      ([0n, 1n, 19n, 20n].includes(nr) && descriptor?.kind === 'node');
+      ([0n, 1n, 17n, 18n, 19n, 20n].includes(nr) && descriptor?.kind === 'node');
     if (filesystemControl && filesystemAccess)
       return withSharedFilesystem(() => syscallUnlocked(instructionPc));
     return syscallUnlocked(instructionPc);
@@ -1253,6 +1292,64 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const length = Number(c > 0x100000n ? 0x100000n : c);
       const result = readToBuffer(description, b, length);
       return BigInt(result.error ?? result.length);
+    }
+    if (nr === 17n) { // pread64
+      const fd = signed32(a), description = current.fds.get(fd);
+      if (!description) return -9n;
+      if (description.kind !== 'node') return -29n; // -ESPIPE
+      const position = BigInt.asIntN(64, get('r10'));
+      if (position < 0n) return -22n;
+      if (c === 0n) return 0n;
+      const length = Number(c > 0x100000n ? 0x100000n : c);
+      const node = description.node;
+      if (node.type === 'file' && !node.loaded) {
+        const loaded = loadLazyFile(description.path, node);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+      }
+      if (node.type === 'directory') return -21n;
+      if (node.type === 'device') {
+        if (node.device === 'null') return 0n;
+        writeBytes(b, new Uint8Array(length));
+        return BigInt(length);
+      }
+      const data = node.data ?? new Uint8Array();
+      const start = position >= BigInt(data.length) ? data.length : Number(position);
+      const bytes = data.slice(start, Math.min(data.length, start + length));
+      writeBytes(b, bytes);
+      const accessed = timestampNow();
+      node.atimeSec = accessed.seconds;
+      node.atimeNsec = accessed.nanoseconds;
+      return BigInt(bytes.length);
+    }
+    if (nr === 18n) { // pwrite64
+      const fd = signed32(a), description = current.fds.get(fd);
+      if (!description) return -9n;
+      if (description.kind !== 'node') return -29n; // -ESPIPE
+      const position = BigInt.asIntN(64, get('r10'));
+      if (position < 0n) return -22n;
+      const length = Number(c > 0x100000n ? 0x100000n : c);
+      const bytes = readBytes(b, length);
+      const node = description.node;
+      if (node.readonly) return -13n;
+      if (node.type === 'device') return BigInt(bytes.length);
+      if (node.type !== 'file') return -21n;
+      if (node.type === 'file' && !node.loaded) {
+        const loaded = loadLazyFile(description.path, node);
+        if (loaded.error !== undefined) return BigInt(loaded.error);
+      }
+      if (bytes.length === 0) return 0n;
+      const start = Number(position);
+      if (!Number.isSafeInteger(start) || start + bytes.length > (1 << 30)) return -27n;
+      const data = new Uint8Array(Math.max(node.data.length, start + bytes.length));
+      data.set(node.data);
+      data.set(bytes, start);
+      node.data = data;
+      node.loaded = true;
+      node.lazyURL = null;
+      node.disk = null;
+      node.size = data.length;
+      setNodeTimes(node, null, timestampNow());
+      return BigInt(bytes.length);
     }
     if (nr === 19n) { // readv
       const fd = signed32(a), description = current.fds.get(fd);
@@ -1489,6 +1586,41 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       statBuffer(c, result.node);
       return 0n;
     }
+    if (nr === 137n) { // statfs
+      const path = readCString(a);
+      if (path === null) return -36n;
+      const result = pathAt(path);
+      if (!result.node) return BigInt(result.error ?? -2);
+      writeStatfs(b);
+      return 0n;
+    }
+    if (nr === 332n) { // statx
+      const dirfd = signed32(a), path = readCString(b);
+      const flags = Number(BigInt.asUintN(32, c));
+      const statxbuf = get('r8');
+      if (path === null) return -36n;
+      if (flags & ~(0x100 | 0x800 | 0x1000 | 0x6000)) return -22n;
+      let node;
+      if (path === '' && (flags & 0x1000) !== 0) {
+        const description = current.fds.get(dirfd);
+        if (!description) return -9n;
+        if (description.kind === 'node') node = description.node;
+        else if (description.kind === 'socket') node = {
+          ino: description.ino, type: 'socket', mode: 0o140777, data: null,
+        };
+        else if (isPipeDescriptor(description)) node = {
+          ino: pipeControl(description)[PIPE_INO], type: 'fifo', mode: 0o10600, data: null,
+        };
+        else node = { ino: dirfd + 1, type: 'device', mode: 0o20666, data: null };
+      } else {
+        if (path === '') return -2n;
+        const result = pathAt(path, dirfd, !(flags & 0x100));
+        if (!result.node) return BigInt(result.error ?? -2);
+        node = result.node;
+      }
+      writeStatx(statxbuf, node);
+      return 0n;
+    }
     if (nr === 21n || nr === 269n) { // access, faccessat
       const dirfd = nr === 21n ? -100 : signed32(a);
       const path = readCString(nr === 21n ? a : b);
@@ -1687,6 +1819,13 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       return 0n;
     }
     if (nr === 186n) return BigInt(current.pid); // gettid
+    if (nr === 204n) { // sched_getaffinity
+      const pid = signed32(a);
+      if (b < 8n || (b & 7n) !== 0n) return -22n; // -EINVAL
+      if (pid !== 0 && pid !== current.pid) return -3n; // -ESRCH
+      store(c, 8, 1n); // single CPU: bit 0
+      return 8n;
+    }
     if (nr === 200n) { // tkill
       const tid = signed32(a), signal = signed32(b);
       if (signal < 0 || signal > 64) return -22n; // -EINVAL

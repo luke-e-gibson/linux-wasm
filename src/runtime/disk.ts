@@ -173,19 +173,31 @@ function normalizeDiskPath(path: string): string[] {
  * the file entry it ultimately names (e.g. "bin/busybox").
  */
 export function resolveDiskPath(index: DiskIndex, path: string): { path: string; entry: DiskFileEntry } {
-  let parts = normalizeDiskPath(path);
-  for (let depth = 0; depth <= 40; depth++) {
-    const rel = parts.join('/');
-    const entry = index.entries[rel];
-    if (!entry) throw new Error(`${path}: not found in ${index.source}`);
-    if (entry.type === 'file') return { path: rel, entry };
-    if (entry.type === 'directory') throw new Error(`${path}: is a directory in ${index.source}`);
-    const parent = parts.slice(0, -1);
-    parts = entry.target.startsWith('/')
-      ? normalizeDiskPath(entry.target)
-      : normalizeDiskPath([...parent, ...entry.target.split('/')].join('/'));
-  }
-  throw new Error(`${path}: too many symlink levels in ${index.source}`);
+  const resolve = (parts: string[], depth: number): { path: string; entry: DiskFileEntry } => {
+    if (depth > 40) throw new Error(`${path}: too many symlink levels in ${index.source}`);
+    for (let i = 0; i < parts.length; i++) {
+      const prefix = parts.slice(0, i + 1);
+      const rel = prefix.join('/');
+      const entry = index.entries[rel];
+      if (!entry) throw new Error(`${path}: not found in ${index.source}`);
+      if (entry.type === 'symlink') {
+        const parent = prefix.slice(0, -1);
+        const target = entry.target.startsWith('/')
+          ? normalizeDiskPath(entry.target)
+          : normalizeDiskPath([...parent, ...entry.target.split('/')].join('/'));
+        return resolve([...target, ...parts.slice(i + 1)], depth + 1);
+      }
+      if (i < parts.length - 1) {
+        if (entry.type !== 'directory')
+          throw new Error(`${path}: not found in ${index.source}`);
+        continue;
+      }
+      if (entry.type === 'directory') throw new Error(`${path}: is a directory in ${index.source}`);
+      return { path: rel, entry };
+    }
+    throw new Error(`${path}: not found in ${index.source}`);
+  };
+  return resolve(normalizeDiskPath(path), 0);
 }
 
 /** Assemble a file from its chunks, fetching each chunk range in order. */

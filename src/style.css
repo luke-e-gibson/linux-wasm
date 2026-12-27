@@ -265,6 +265,18 @@ code {
   }
 }
 
+footer {
+  text-align: center;
+  padding: 32px;
+  font-size: 14px;
+  color: var(--text);
+  border-top: 1px solid var(--border);
+  @media (max-width: 1024px) {
+    padding: 24px 20px;
+    font-size: 13px;
+  }
+}
+
 #spacer {
   height: 88px;
   border-top: 1px solid var(--border);

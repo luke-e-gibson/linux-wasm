@@ -14,7 +14,7 @@ import {
   SYSTEM_MEMORY_BUFFER_BYTES,
 } from './procfs.ts';
 
-const GUEST_LIMIT = 0x08000000; // 128 MiB direct guest address window
+const GUEST_LIMIT = 0x28000000; // 640 MiB direct guest address window
 const GUEST_LIMIT_BIG = BigInt(GUEST_LIMIT);
 const STATE = GUEST_LIMIT; // where remill's State struct lives in wasm memory
 const SLOT = 65536; // memory given to each translated module
@@ -23,8 +23,40 @@ const MEMORY_PAGE_SIZE = 65536;
 const MODULE_BASE = STATE + MEMORY_PAGE_SIZE;
 const INITIAL_MEMORY_PAGES = MODULE_BASE / MEMORY_PAGE_SIZE;
 const BRK_START = 0x00800000n; // 8 MiB
-const MMAP_START = 0x02000000n; // 32 MiB
-const STACK_TOP = 0x07f00000n; // 127 MiB, below the state page
+const MMAP_START = 0x02000000n; // 32 MiB: dynamic loader shared libraries
+const DYNAMIC_BASE_LIMIT = 0x05000000n; // 80 MiB: dynamic PIE main / interpreter
+// The stack lives near the top of the window. Dynamic PIE images (including
+// Go binaries) are loaded at DYNAMIC_BASE and can be much larger than the old
+// 128 MiB layout allowed, so keep the stack far away from them.
+const STACK_TOP = 0x27f00000n; // 639 MiB
+// Virtual memory layout:
+//   0 .. 257 MiB       images, brk, dynamic libraries, sparse metadata shadows
+//   257 .. 624 MiB     general mmap allocations (heap arenas, stacks, data)
+//   624 .. 640 MiB     reserved for the initial stack
+const VM_META_START = 0x10000000; // 256 MiB, shadow area for sparse Go reservations
+const VM_SHADOW_SLOT_SIZE = 0x10000;
+const VM_SHADOW_SLOTS = 16;
+const VM_META_END = VM_META_START + VM_SHADOW_SLOTS * VM_SHADOW_SLOT_SIZE;
+const VM_FREE_START = VM_META_END; // 257 MiB
+const VM_STACK_RESERVED_START = 0x27000000; // 624 MiB
+const VM_FREE_END = VM_STACK_RESERVED_START;
+const VM_BRK_LIMIT = 0x10000000n; // 256 MiB
+type VmInterval = { start: number; end: number };
+type VmMap = { start: number; end: number; prot: number };
+type VmSparse = {
+  base: bigint;
+  size: bigint;
+  slot: number;
+  shadowStart: number;
+  shadowEnd: number;
+};
+type VmState = {
+  free: VmInterval[];
+  maps: VmMap[];
+  sparse: VmSparse[];
+  nextShadowSlot: number;
+  nextThreadId: number;
+};
 export const INPUT_CAPACITY = 1 << 20;
 export const STDIN_HEADER_SIZE = 16;
 export const STDIN_COLS_INDEX = 2;
@@ -82,8 +114,18 @@ type SocketDescriptor = {
   nonblock: boolean;
   ino: number;
 };
+type EventFdDescriptor = {
+  kind: 'eventfd';
+  counter: number;
+  flags: number;
+  semaphore: boolean;
+};
+type EpollDescriptor = {
+  kind: 'epoll';
+  watches: Map<number, { events: number; data: bigint }>;
+};
 type FileDescriptor = NodeDescriptor | StdioDescriptor | PipeDescriptor |
-  SocketDescriptor;
+  SocketDescriptor | EventFdDescriptor | EpollDescriptor;
 type Termios = {
   iflag: number;
   oflag: number;
@@ -153,6 +195,9 @@ type Process = {
   argv?: string[];
   env?: Record<string, string>;
   tty: TtyState;
+  brkStart?: bigint;
+  brkLimit?: bigint;
+  vm?: VmState;
 };
 type LoadFileResult = {
   bytes?: Uint8Array;
@@ -396,19 +441,50 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     const pages = new Map<bigint, Uint8Array>();
     const words = new Uint32Array(memory.buffer, 0, GUEST_LIMIT / 4);
     const wordsPerPage = 4096 / 4;
-    const pageCount = GUEST_LIMIT / 4096;
-    for (let page = 0; page < pageCount; page++) {
-      let nonZero = false;
-      const base = page * wordsPerPage;
-      for (let i = 0; i < wordsPerPage; i++) {
-        if (words[base + i] !== 0) {
-          nonZero = true;
-          break;
-        }
+    const ranges: VmInterval[] = [];
+    const addRange = (start: number, end: number) => {
+      const clampedStart = Math.max(0, Math.floor(start));
+      const clampedEnd = Math.min(GUEST_LIMIT, Math.ceil(end));
+      if (clampedStart < clampedEnd) ranges.push({ start: clampedStart, end: clampedEnd });
+    };
+    for (const segment of imageSegments as any[]) {
+      const start = Number(segment.addr);
+      addRange(start, start + Number(segment.memsz ?? segment.bytes.length));
+    }
+    if (current.mapped > MMAP_START) {
+      addRange(Number(MMAP_START), Number(current.mapped));
+    }
+    const brkStart = Number(current.brkStart ?? BRK_START);
+    addRange(brkStart, Number(current.brk));
+    addRange(VM_STACK_RESERVED_START, GUEST_LIMIT);
+    for (const map of current.vm?.maps ?? []) {
+      addRange(map.start, map.end);
+    }
+    const merged: VmInterval[] = [];
+    for (const range of ranges.sort((a, b) => a.start - b.start)) {
+      const previous = merged[merged.length - 1];
+      if (previous && range.start <= previous.end) {
+        previous.end = Math.max(previous.end, range.end);
+      } else {
+        merged.push({ ...range });
       }
-      if (nonZero) {
-        const start = page * 4096;
-        pages.set(BigInt(page), memoryBytes.slice(start, start + 4096));
+    }
+    for (const range of merged) {
+      const firstPage = Math.floor(range.start / 4096);
+      const lastPage = Math.ceil(range.end / 4096);
+      for (let page = firstPage; page < lastPage; page++) {
+        let nonZero = false;
+        const base = page * wordsPerPage;
+        for (let i = 0; i < wordsPerPage; i++) {
+          if (words[base + i] !== 0) {
+            nonZero = true;
+            break;
+          }
+        }
+        if (nonZero) {
+          const start = page * 4096;
+          pages.set(BigInt(page), memoryBytes.slice(start, start + 4096));
+        }
       }
     }
     return pages;
@@ -462,6 +538,125 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     while (exponent < -1022) { value *= 2 ** -1022; exponent += 1022; }
     return value * 2 ** exponent;
   };
+
+  function newVmState(): VmState {
+    return {
+      free: [{ start: VM_FREE_START, end: VM_FREE_END }],
+      maps: [],
+      sparse: [],
+      nextShadowSlot: 1,
+      nextThreadId: 1,
+    };
+  }
+
+  const vmState = (): VmState => (current.vm ??= newVmState());
+  const alignUpNumber = (value: number, alignment: number) =>
+    Math.ceil(value / alignment) * alignment;
+
+  function vmAddFreeInterval(state: VmState, start: number, end: number) {
+    if (start >= end) return;
+    const intervals = [...state.free, { start, end }]
+      .sort((left, right) => left.start - right.start);
+    const merged: VmInterval[] = [];
+    for (const interval of intervals) {
+      const previous = merged[merged.length - 1];
+      if (previous && interval.start <= previous.end) {
+        previous.end = Math.max(previous.end, interval.end);
+      } else {
+        merged.push({ start: interval.start, end: interval.end });
+      }
+    }
+    state.free = merged;
+  }
+
+  function vmRemoveFreeRange(state: VmState, start: number, end: number) {
+    const remaining: VmInterval[] = [];
+    for (const interval of state.free) {
+      if (interval.end <= start || interval.start >= end) {
+        remaining.push(interval);
+        continue;
+      }
+      if (interval.start < start) remaining.push({ start: interval.start, end: start });
+      if (interval.end > end) remaining.push({ start: end, end: interval.end });
+    }
+    state.free = remaining;
+  }
+
+  function vmFreeIntervalContaining(state: VmState, start: number, end: number) {
+    return state.free.find((interval) => interval.start <= start && interval.end >= end);
+  }
+
+  function vmAllocateRange(state: VmState, size: number, alignment: number, prot: number) {
+    for (const interval of state.free) {
+      const start = alignUpNumber(interval.start, alignment);
+      const end = start + size;
+      if (end > interval.end) continue;
+      vmRemoveFreeRange(state, start, end);
+      state.maps.push({ start, end, prot });
+      return start;
+    }
+    return null;
+  }
+
+  function vmAllocateAt(state: VmState, start: number, size: number, prot: number) {
+    if (start < VM_FREE_START || start + size > VM_FREE_END) return null;
+    if (!vmFreeIntervalContaining(state, start, start + size)) return null;
+    vmRemoveFreeRange(state, start, start + size);
+    state.maps.push({ start, end: start + size, prot });
+    return start;
+  }
+
+  function vmMapFixed(state: VmState, start: number, end: number, prot: number) {
+    vmRemoveFreeRange(state, start, end);
+    const remaining: VmMap[] = [];
+    for (const map of state.maps) {
+      if (map.end <= start || map.start >= end) {
+        remaining.push(map);
+        continue;
+      }
+      if (map.start < start) remaining.push({ ...map, end: start });
+      if (map.end > end) remaining.push({ ...map, start: end });
+    }
+    remaining.push({ start, end, prot });
+    state.maps = remaining;
+  }
+
+  function vmUnmapRange(state: VmState, start: number, end: number) {
+    if (start >= end) return;
+    const remaining: VmMap[] = [];
+    for (const map of state.maps) {
+      if (map.end <= start || map.start >= end) {
+        remaining.push(map);
+        continue;
+      }
+      if (map.start < start) remaining.push({ ...map, end: start });
+      if (map.end > end) remaining.push({ ...map, start: end });
+      const freedStart = Math.max(map.start, start);
+      const freedEnd = Math.min(map.end, end);
+      const freeStart = Math.max(freedStart, VM_FREE_START);
+      const freeEnd = Math.min(freedEnd, VM_FREE_END);
+      if (freeStart < freeEnd) vmAddFreeInterval(state, freeStart, freeEnd);
+    }
+    state.maps = remaining;
+  }
+
+  function vmAllocateSparse(length: number): bigint | null {
+    const state = vmState();
+    const slot = state.nextShadowSlot++;
+    if (slot >= VM_SHADOW_SLOTS) return null;
+    const shadowStart = VM_META_START + slot * VM_SHADOW_SLOT_SIZE;
+    const shadowEnd = shadowStart + VM_SHADOW_SLOT_SIZE;
+    // Go's page allocator and scavenger index large power-of-two metadata
+    // arrays by heap address. For low guest addresses the accessed entry is
+    // halfway through the reservation; position that midpoint (and a slot for
+    // address deltas) inside the real guest shadow window.
+    const base = BigInt.asUintN(64, BigInt(shadowStart) - BigInt(length) / 2n);
+    state.sparse.push({
+      base, size: BigInt(length), slot, shadowStart, shadowEnd,
+    });
+    state.maps.push({ start: shadowStart, end: shadowEnd, prot: 0 });
+    return base;
+  }
 
   const ttyDecoder = new TextDecoder();
   const stdoutDecoder = new TextDecoder();
@@ -1035,6 +1230,18 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (description.kind === 'pipe-read')
       return readPipe(description, address, length);
     if (description.kind === 'socket') return { error: -107 }; // -ENOTCONN
+    if (description.kind === 'eventfd') {
+      if (length < 8) return { error: -22 };
+      if (description.counter === 0) return { error: -11 }; // -EAGAIN
+      const value = description.semaphore ? 1 : description.counter;
+      if (!description.semaphore) description.counter = 0;
+      else description.counter -= 1;
+      const buffer = new Uint8Array(8);
+      new DataView(buffer.buffer).setBigUint64(0, BigInt(value), true);
+      writeBytes(address, buffer);
+      return { length: 8 };
+    }
+    if (description.kind === 'epoll') return { error: -22 };
     if (description.kind !== 'node') return { error: -9 };
     if (description.node.type === 'file' && !description.node.loaded) {
       const loaded = loadLazyFile(description.path, description.node);
@@ -1045,6 +1252,65 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     writeBytes(address, result.bytes);
     return { length: result.bytes.length };
   };
+  const descriptorPollEvents = (description: FileDescriptor, requested: number) => {
+    let revents = 0;
+    if (description.kind === 'stdin') {
+      if ((requested & 1) && ttyInputAvailable()) revents |= 1;
+    } else if (description.kind === 'stdout' || description.kind === 'stderr') {
+      if (requested & 4) revents |= 4;
+    } else if (description.kind === 'pipe-read') {
+      const control = pipeControl(description);
+      lockPipe(control);
+      const head = Atomics.load(control, PIPE_HEAD) >>> 0;
+      const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
+      const hasData = tail !== head;
+      const writers = Atomics.load(control, PIPE_WRITERS);
+      unlockPipe(control);
+      if ((requested & 1) && (hasData || writers <= 0)) revents |= 1;
+      if (writers <= 0) revents |= 0x10; // POLLHUP
+    } else if (description.kind === 'pipe-write') {
+      const control = pipeControl(description);
+      lockPipe(control);
+      const head = Atomics.load(control, PIPE_HEAD) >>> 0;
+      const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
+      const space = PIPE_CAPACITY - ((tail - head) >>> 0);
+      const readers = Atomics.load(control, PIPE_READERS);
+      unlockPipe(control);
+      if (readers <= 0) revents |= 0x8; // POLLERR
+      else if ((requested & 4) && space > 0) revents |= 4;
+    } else if (description.kind === 'node') {
+      if ((requested & 1) && (description.node.type !== 'file' || !description.node.loaded ||
+          description.offset < (description.node.data?.length ?? 0)))
+        revents |= 1;
+      if ((requested & 4) && description.node.type === 'file' &&
+          (description.flags & 3) !== 0)
+        revents |= 4;
+    } else if (description.kind === 'socket') {
+      if (requested & 4) revents |= 4;
+    } else if (description.kind === 'eventfd') {
+      if ((requested & 1) && description.counter > 0) revents |= 1;
+      if (requested & 4) revents |= 4;
+    } else if (description.kind === 'epoll') {
+      if (requested & 1) revents |= 1;
+      if (requested & 4) revents |= 4;
+    }
+    return revents;
+  };
+
+  const writeEventFd = (description: EventFdDescriptor, bytes: Uint8Array,
+    length: number): { length?: number; error?: number } => {
+    if (length !== 8) return { error: -22 };
+    const view = new DataView(bytes.buffer, bytes.byteOffset, 8);
+    const value = view.getBigUint64(0, true);
+    if (value === 0n || value === U64_MAX) return { error: -22 };
+    const added = Number(value);
+    if (!Number.isSafeInteger(added) || description.counter + added > Number.MAX_SAFE_INTEGER) {
+      return { error: -11 };
+    }
+    description.counter += added;
+    return { length: 8 };
+  };
+
   const writeFileDescription = (description, bytes) => {
     const node = description.node;
     if (node.readonly) return { error: -13 };
@@ -1195,6 +1461,8 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
 
   function syscallUnlocked(instructionPc) {
     const nr = get('rax'), a = get('rdi'), b = get('rsi'), c = get('rdx');
+    if (nr === 56n || nr === 435n || nr === 158n || nr === 218n)
+      console.error('SYSCALL', nr.toString(), a.toString(16), b.toString(16), c.toString(16));
     if (nr === 7n || nr === 271n) { // poll, ppoll
       if (b > 1024n) return -22n;
       const count = Number(b);
@@ -1220,40 +1488,9 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
           const fd = signed32(load(at, 4));
           const events = Number(load(at + 4n, 2));
           const description = current.fds.get(fd);
-          let revents = 0;
-          if (!description) revents = 0x20; // POLLNVAL
-          else if (description.kind === 'stdin') {
-            if ((events & 1) && ttyInputAvailable()) revents |= 1; // POLLIN
-          } else if (description.kind === 'stdout' || description.kind === 'stderr') {
-            if (events & 4) revents |= 4; // POLLOUT
-          } else if (description.kind === 'pipe-read') {
-            const control = pipeControl(description);
-            lockPipe(control);
-            const head = Atomics.load(control, PIPE_HEAD) >>> 0;
-            const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
-            const hasData = tail !== head;
-            const writers = Atomics.load(control, PIPE_WRITERS);
-            unlockPipe(control);
-            if ((events & 1) && (hasData || writers <= 0)) revents |= 1;
-            if (writers <= 0) revents |= 0x10; // POLLHUP
-          } else if (description.kind === 'pipe-write') {
-            const control = pipeControl(description);
-            lockPipe(control);
-            const head = Atomics.load(control, PIPE_HEAD) >>> 0;
-            const tail = Atomics.load(control, PIPE_TAIL) >>> 0;
-            const space = PIPE_CAPACITY - ((tail - head) >>> 0);
-            const readers = Atomics.load(control, PIPE_READERS);
-            unlockPipe(control);
-            if (readers <= 0) revents |= 0x8; // POLLERR
-            else if ((events & 4) && space > 0) revents |= 4;
-          } else if (description.kind === 'node') {
-            if (events & 1 && (description.node.type !== 'file' || !description.node.loaded ||
-                description.offset < (description.node.data?.length ?? 0)))
-              revents |= 1;
-            if (events & 4 && description.node.type === 'file' &&
-                (description.flags & 3) !== 0)
-              revents |= 4;
-          }
+          const revents = description
+            ? descriptorPollEvents(description, events)
+            : 0x20; // POLLNVAL
           store(at + 6n, 2, BigInt(revents));
           if (revents) ready++;
         }
@@ -1280,6 +1517,102 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       const [readFd, writeFd] = openPipe(flags);
       store(a, 4, BigInt(readFd));
       store(a + 4n, 4, BigInt(writeFd));
+      return 0n;
+    }
+    if (nr === 290n) { // eventfd2(initval, flags)
+      const initval = Number(BigInt.asUintN(32, a));
+      const flags = Number(BigInt.asUintN(32, b));
+      if (flags & ~(O_NONBLOCK | O_CLOEXEC | 1)) return -22n;
+      const fd = allocateFd();
+      current.fds.set(fd, {
+        kind: 'eventfd',
+        counter: initval,
+        flags,
+        semaphore: (flags & 1) !== 0,
+      });
+      if (flags & O_CLOEXEC) current.cloexec.add(fd);
+      return BigInt(fd);
+    }
+    if (nr === 291n) { // epoll_create1(flags)
+      const flags = Number(BigInt.asUintN(32, a));
+      if (flags & ~O_CLOEXEC) return -22n;
+      const fd = allocateFd();
+      current.fds.set(fd, { kind: 'epoll', watches: new Map() });
+      if (flags & O_CLOEXEC) current.cloexec.add(fd);
+      return BigInt(fd);
+    }
+    if (nr === 233n) { // epoll_ctl(epfd, op, fd, event)
+      const epfd = signed32(a), op = signed32(b), fd = signed32(c);
+      const description = current.fds.get(epfd);
+      if (!description || description.kind !== 'epoll') return -9n;
+      if (op !== 2 && !current.fds.has(fd)) return -9n; // DEL may race with close
+      if (op === 1 || op === 3) { // ADD, MOD
+        const eventPointer = get('r10');
+        if (!eventPointer) return -14n;
+        if (op === 1 && description.watches.has(fd)) return -17n; // EEXIST
+        if (op === 3 && !description.watches.has(fd)) return -2n; // ENOENT
+        const events = Number(load(eventPointer, 4)) >>> 0;
+        const data = load(eventPointer + 4n, 8);
+        description.watches.set(fd, { events, data });
+        return 0n;
+      }
+      if (op === 2) { // DEL
+        if (!description.watches.has(fd)) return -2n;
+        description.watches.delete(fd);
+        return 0n;
+      }
+      return -22n;
+    }
+    if (nr === 232n || nr === 281n) { // epoll_wait, epoll_pwait
+      const description = current.fds.get(signed32(a));
+      if (!description || description.kind !== 'epoll') return -9n;
+      const maxEvents = Number(c);
+      if (maxEvents <= 0 || maxEvents > 65536n) return -22n;
+      const timeout = signed32(get('r10'));
+      const scanEpoll = () => {
+        let count = 0;
+        for (const [fd, watch] of description.watches) {
+          if (count >= maxEvents) break;
+          const target = current.fds.get(fd);
+          let revents = 0;
+          if (!target) {
+            revents = 0x8 | 0x10; // EPOLLERR | EPOLLHUP
+          } else {
+            revents = descriptorPollEvents(target, watch.events) &
+              (watch.events | 0x8 | 0x10 | 0x2000);
+          }
+          if (!revents) continue;
+          const at = b + BigInt(count) * 12n;
+          store(at, 4, BigInt(revents >>> 0));
+          store(at + 4n, 8, watch.data);
+          count++;
+        }
+        return count;
+      };
+      let count = scanEpoll();
+      if (count === 0 && timeout !== 0) {
+        const watchesStdin = [...description.watches.entries()].some(([fd, watch]) => {
+          const target = current.fds.get(fd);
+          return target?.kind === 'stdin' && (watch.events & 1) !== 0;
+        });
+        if (watchesStdin && stdinIndex) {
+          const tail = Atomics.load(stdinIndex, 1);
+          Atomics.wait(stdinIndex, 1, tail, timeout < 0 ? Infinity : timeout);
+        } else if (timeout > 0) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, timeout);
+        } else if (timeout < 0) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+        count = scanEpoll();
+      }
+      return BigInt(count);
+    }
+    if (nr === 131n) { // sigaltstack
+      if (b !== 0n) {
+        store(b, 8, 0n); // ss_sp
+        store(b + 8n, 4, 2n); // SS_DISABLE
+        store(b + 16n, 8, 0n); // ss_size
+      }
       return 0n;
     }
     if (nr === 41n) { // socket: allocates an unconnected socket; there is no
@@ -1504,6 +1837,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         return BigInt(result.error ?? result.length);
       }
       if (description.kind === 'socket') return -107n; // -ENOTCONN
+      if (description.kind === 'eventfd') {
+        const result = writeEventFd(description, bytes, length);
+        return BigInt(result.error ?? result.length);
+      }
       if (description.kind !== 'node') return -9n;
       if (description.node.type === 'file' && !description.node.loaded) {
         const loaded = loadLazyFile(description.path, description.node);
@@ -1539,6 +1876,10 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         return BigInt(result.error ?? result.length);
       }
       if (description.kind === 'socket') return -107n; // -ENOTCONN
+      if (description.kind === 'eventfd') {
+        const result = writeEventFd(description, bytes, bytes.length);
+        return BigInt(result.error ?? result.length);
+      }
       if (description.kind !== 'node') return -9n;
       if (description.node.type === 'file' && !description.node.loaded) {
         const loaded = loadLazyFile(description.path, description.node);
@@ -2014,27 +2355,62 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     if (nr === 110n) return BigInt(current.parentPid); // getppid
     if (nr === 12n) { // brk
       if (a === 0n) return current.brk;
-      if (a >= BRK_START && a < MMAP_START) current.brk = a;
+      const limit = current.brkLimit ?? VM_BRK_LIMIT;
+      if (a >= current.brk && a < limit) {
+        const previous = current.brk;
+        current.brk = a;
+        if (a > previous) zeroBytes(previous, Number(a - previous));
+      }
       return current.brk;
     }
     if (nr === 9n) { // mmap(addr, len, prot, flags, fd, offset)
       if (b === 0n) return -22n; // -EINVAL
       const prot = Number(c & 7n);
       const flags = get('r10');
-      const alignedLength = (b + 4095n) & ~4095n;
-      let addr;
-      if (flags & 0x10n || a !== 0n) { // MAP_FIXED or an explicit hint
-        addr = a & ~4095n;
+      const alignedLengthBig = (b + 4095n) & ~4095n;
+      if (alignedLengthBig > GUEST_LIMIT_BIG) return -12n;
+      const alignedLength = Number(alignedLengthBig);
+      const anonymous = (flags & 0x20n) !== 0n;
+      const fixed = (flags & 0x10n) !== 0n;
+      const fixedNoReplace = (flags & 0x100000n) !== 0n;
+      const state = vmState();
+      // Go's page allocator reserves large (>= 512 MiB) PROT_NONE metadata
+      // arrays and only touches the region around the midpoint corresponding
+      // to its heap addresses. Keep that midpoint in the guest window while
+      // treating the reservation as sparse.
+      if (prot === 0 && anonymous && a === 0n && alignedLength >= 0x20000000) {
+        const base = vmAllocateSparse(alignedLength);
+        if (base === null) return -12n;
+        return base;
+      }
+      let addr: number | null = null;
+      if (fixed || fixedNoReplace) {
+        if (a < 0x10000n || (a & 4095n) !== 0n) return -22n;
+        if (a + alignedLengthBig > GUEST_LIMIT_BIG) return -12n;
+        const start = Number(a);
+        const end = Number(a + alignedLengthBig);
+        if (fixedNoReplace && state.maps.some((map) => map.start < end && map.end > start)) {
+          return -17n; // -EEXIST
+        }
+        vmMapFixed(state, start, end, prot);
+        zeroBytes(a, alignedLength);
+        addr = start;
       } else {
-        addr = current.mapped;
-        if (addr + alignedLength > DYNAMIC_BASE) return -12n; // -ENOMEM
-        current.mapped += alignedLength;
+        if (a !== 0n) {
+          // Hints above the 32-bit guest window cannot be honored.
+          if (a >= GUEST_LIMIT_BIG) return -12n;
+          const hint = Number(a & ~4095n);
+          if (hint >= VM_FREE_START && hint < VM_FREE_END) {
+            addr = vmAllocateAt(state, hint, alignedLength, prot);
+          }
+        }
+        if (addr === null) {
+          addr = vmAllocateRange(state, alignedLength, 4096, prot);
+          if (addr === null) return -12n;
+        }
+        if (!(anonymous && prot === 0)) zeroBytes(BigInt(addr), alignedLength);
       }
-      if (addr < 0x10000n || addr + alignedLength > GUEST_LIMIT_BIG) return -12n;
-      if (flags & 0x20n) { // MAP_ANONYMOUS: fresh zero pages
-        zeroBytes(addr, Number(alignedLength));
-        return addr;
-      }
+      if (anonymous) return BigInt(addr);
       // File-backed: copy the file's bytes in (private semantics; writes
       // land in the copied pages). This is how the dynamic linker maps
       // shared libraries, so tell the runner about executable mappings.
@@ -2046,15 +2422,68 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         if (loaded.error !== undefined) return BigInt(loaded.error);
       }
       const data = description.node.data;
-      const base = Number(get('r9'));
+      const fileOffset = Number(BigInt.asUintN(64, get('r9')));
       const count = Number(b);
-      const available = base < data.length ? Math.min(count, data.length - base) : 0;
-      if (available > 0) writeBytes(addr, data, available, base);
-      if (available < count) {
-        zeroBytes(BigInt.asUintN(64, addr + BigInt(available)), count - available);
+      const available = fileOffset < data.length
+        ? Math.min(count, data.length - fileOffset) : 0;
+      if (available > 0) writeBytes(BigInt(addr), data, available, fileOffset);
+      if (available < alignedLength) {
+        zeroBytes(BigInt(addr + available), alignedLength - available);
       }
-      if (prot & 1) processHooks.onMapFile?.(description.path, addr, get('r9'), b, prot);
-      return addr;
+      if (prot & 1) {
+        processHooks.onMapFile?.(description.path, BigInt(addr), get('r9'), b, prot);
+      }
+      return BigInt(addr);
+    }
+    if (nr === 11n) { // munmap
+      if ((a & 4095n) !== 0n || b === 0n) return -22n;
+      if (a >= GUEST_LIMIT_BIG) return 0n;
+      const lenBig = (b + 4095n) & ~4095n;
+      const state = vmState();
+      const base = BigInt.asUintN(64, a);
+      if (state.sparse.some((entry) => entry.base === base && entry.size === lenBig)) {
+        return 0n;
+      }
+      const start = Number(a);
+      const end = a + lenBig > GUEST_LIMIT_BIG ? GUEST_LIMIT : Number(a + lenBig);
+      vmUnmapRange(state, start, end);
+      return 0n;
+    }
+    if (nr === 27n) { // mincore(addr, length, vec)
+      if ((a & 4095n) !== 0n || b <= 0n || c === 0n) return -22n;
+      if (a >= GUEST_LIMIT_BIG || a + b > GUEST_LIMIT_BIG) return -12n;
+      const pages = Number((b + 4095n) / 4096n);
+      if (pages > 65536) return -12n;
+      for (let index = 0; index < pages; index++) {
+        store(c + BigInt(index), 1, 1n); // resident
+      }
+      return 0n;
+    }
+    if (nr === 28n) return 0n; // madvise
+    if (nr === 24n) return 0n; // sched_yield
+    if (nr === 202n) { // futex: single-threaded emulation with spurious wakes
+      const op = signed32(b) & ~128; // strip FUTEX_PRIVATE_FLAG
+      const timeout = get('r10');
+      if (op === 0 || op === 9 || op === 6) { // WAIT / WAIT_BITSET / LOCK_PI
+        const uaddr = BigInt.asUintN(64, a);
+        const currentValue = load(uaddr, 4);
+        const expected = BigInt.asUintN(32, c);
+        if (currentValue !== expected && op !== 6) return -11n; // -EAGAIN
+        if (timeout !== 0n) {
+          const seconds = BigInt.asIntN(64, load(timeout, 8));
+          const nanoseconds = BigInt.asIntN(64, load(timeout + 8n, 8));
+          if (seconds >= 0n && nanoseconds >= 0n && nanoseconds < 1000000000n) {
+            const milliseconds = Number(seconds) * 1000 + Number(nanoseconds) / 1e6;
+            if (milliseconds > 0) {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
+                Math.min(milliseconds, 1000));
+            }
+          }
+        }
+        return 0n;
+      }
+      if (op === 1 || op === 10) return 0n; // WAKE / WAKE_BITSET
+      return 0n; // unknown futex operation: treat as a spurious wake
     }
     if (nr === 318n) { // getrandom(buf, len, flags)
       const count = Number(b);
@@ -2065,7 +2494,7 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       writeBytes(a, bytes);
       return b;
     }
-    if (nr === 10n || nr === 11n) return 0n; // mprotect, munmap
+    if (nr === 10n) return 0n; // mprotect
     if (nr === 158n) { // arch_prctl: thread-local storage base
       if (a === 0x1002n) set('fs', b);
       else if (a === 0x1001n) set('gs', b);
@@ -2242,6 +2671,13 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
     }
     if (nr === 56n) {
       const flags = Number(BigInt.asUintN(32, a));
+      // Go's runtime creates OS threads with CLONE_THREAD. This runtime is
+      // single-threaded, so acknowledge the thread creation (notably sysmon)
+      // without spawning a separate worker/address space.
+      if ((flags & 0x10000) !== 0) {
+        const state = vmState();
+        return BigInt(1000 + current.pid * 100 + state.nextThreadId++);
+      }
       if ((flags & ~0xff) !== 0 || (flags !== 0 && flags !== 17)) return -38n;
       return fork(instructionPc, b);
     }
@@ -2322,9 +2758,18 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
   function loadImage() {
     resetGuestMemory();
     current.pages = new Map();
-    for (const { addr, bytes } of imageSegments) writeBytes(addr, bytes);
-    current.brk = BRK_START;
+    let imageEnd = BRK_START;
+    for (const segment of imageSegments as any[]) {
+      writeBytes(segment.addr, segment.bytes);
+      const segmentEnd = segment.addr + BigInt(segment.memsz ?? segment.bytes.length);
+      if (segmentEnd > imageEnd) imageEnd = segmentEnd;
+    }
+    const brkStart = (imageEnd + 4095n) & ~4095n;
+    current.brk = brkStart > BRK_START ? brkStart : BRK_START;
+    current.brkStart = current.brk;
+    current.brkLimit = current.brk < VM_BRK_LIMIT ? VM_BRK_LIMIT : GUEST_LIMIT_BIG;
     current.mapped = MMAP_START;
+    current.vm = newVmState();
   }
 
   function hostDynamicLoad(path, providedBytes = null) {

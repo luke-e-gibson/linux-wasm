@@ -28,27 +28,27 @@
         },
         {
             "type": "sub-build",
-            "sub-package": "debian-disk",
+            "sub-package": "arch-disk",
             "build": [
                 {
                     "type": "cmd",
-                    "cmd": "docker buildx build -f debian.Dockerfile --output type=oci,dest=out/debian/image.tar ."
+                    "cmd": "docker buildx build -f arch.Dockerfile --output type=oci,dest=out/arch/image.tar ."
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/debian/image.tar --force"
+                    "cmd": "node ${ROOT}/scripts/unpack-oci.mjs ${ROOT}/docker-disk/out/arch/image.tar --force"
                 },
                 {
                     "type": "cmd",
-                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/debian/image"
+                    "cmd": "docker run --rm -v \"${ROOT}:/work\" -w /work precache-bake docker-disk/out/arch/image"
                 },
                 {
                     "type": "cmd",
-                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/debian/image --precache-dir ${ROOT}/docker-disk/out/debian/precache --output ${ROOT}/public/debian.disk"
+                    "cmd": "node ${ROOT}/scripts/build-disk.mjs ${ROOT}/docker-disk/out/arch/image --precache-dir ${ROOT}/docker-disk/out/arch/precache --output ${ROOT}/public/arch.disk"
                 },
                 {
                     "type": "copy",
-                    "src": "${ROOT}/public/debian.disk",
+                    "src": "${ROOT}/public/arch.disk",
                     "dest": "${ROOT}/public/disk.disk"
                 }
             ]
@@ -62,22 +62,28 @@
             "file": "out/alpine/image"
         },
         {
+            "file": "out/alpine/precache"
+        },
+        {
             "file": "out/alpine/precache/precache.json"
         },
         {
             "file": "public/alpine.disk"
         },
         {
-            "file": "out/debian/image.tar"
+            "file": "out/arch/image.tar"
         },
         {
-            "file": "out/debian/image"
+            "file": "out/arch/image"
         },
         {
-            "file": "out/debian/precache/precache.json"
+            "file": "out/arch/precache"
         },
         {
-            "file": "public/debian.disk"
+            "file": "out/arch/precache/precache.json"
+        },
+        {
+            "file": "public/arch.disk"
         },
         {
             "file": "public/disk.disk"

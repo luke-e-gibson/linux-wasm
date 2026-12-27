@@ -90,6 +90,12 @@ async function start() {
 
   const startVmButton = document.getElementById("start-vm") as HTMLButtonElement;
   startVmButton.addEventListener("click", async () => {
+    if(diskSelect.value === "") {
+      term.write("\r\nPlease select a disk to boot.\r\n");
+      startVmButton.disabled = false;
+      return;
+    }
+    term.clear();
     startVmButton.disabled = true;
     diskSelect.disabled = true;
 

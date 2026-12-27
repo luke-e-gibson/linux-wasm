@@ -374,6 +374,16 @@ function tryChmod(dest, mode) {
   }
 }
 
+const WINDOWS_INVALID_CHARS = /[<>:"|?*\x00-\x1f]/;
+const WINDOWS_RESERVED_NAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
+function isHostInvalidPath(rel) {
+  if (process.platform !== 'win32') return false;
+  return rel.split('/').some((part) =>
+    !part || WINDOWS_INVALID_CHARS.test(part) || /[ .]$/.test(part) ||
+    WINDOWS_RESERVED_NAMES.test(part));
+}
+
 function applyLayer(outputDir, rawLayer, layerIndex, stats, dirModes) {
   const what = `layer ${layerIndex}`;
   const entries = parseTar(rawLayer);
@@ -386,6 +396,7 @@ function applyLayer(outputDir, rawLayer, layerIndex, stats, dirModes) {
 
   // Pass 1: whiteouts delete paths from lower layers only.
   for (const { rel, base } of resolved) {
+    if (isHostInvalidPath(rel)) continue;
     if (base === '.wh..wh..opq') {
       const dirRel = rel.slice(0, rel.length - base.length).replace(/\/$/, '');
       const dir = dirRel ? join(outputDir, ...dirRel.split('/')) : outputDir;
@@ -409,6 +420,10 @@ function applyLayer(outputDir, rawLayer, layerIndex, stats, dirModes) {
   // Pass 2: extract the layer's own entries.
   for (const { entry, rel, base } of resolved) {
     if (!rel || base.startsWith('.wh.')) continue;
+    if (isHostInvalidPath(rel)) {
+      stats.skippedInvalid.push(rel);
+      continue;
+    }
     const dest = join(outputDir, ...rel.split('/'));
     const mode = entry.mode & 0o7777;
 
@@ -448,6 +463,10 @@ function applyLayer(outputDir, rawLayer, layerIndex, stats, dirModes) {
           }
         } catch { /* not copyable */ }
         if (!copied) {
+          if (targetRel && isHostInvalidPath(targetRel)) {
+            stats.skippedInvalid.push(rel);
+            continue;
+          }
           throw new CliError(`${what}: cannot create symlink ${rel} -> ${entry.linkName}: ${error.message}`);
         }
         stats.symlinkFallbacks++;
@@ -539,6 +558,7 @@ function main() {
   const stats = {
     files: 0, directories: 0, symlinks: 0, hardlinks: 0,
     whiteouts: 0, symlinkFallbacks: 0, skippedSpecial: [], skippedHardlinks: [],
+    skippedInvalid: [],
   };
   const dirModes = [];
   manifest.layers.forEach((layer, index) => {
@@ -566,6 +586,9 @@ function main() {
   }
   if (stats.skippedHardlinks.length) {
     console.log(`  note: skipped ${stats.skippedHardlinks.length} hardlink(s) with missing targets: ${stats.skippedHardlinks.slice(0, 5).join(', ')}${stats.skippedHardlinks.length > 5 ? ', ...' : ''}`);
+  }
+  if (stats.skippedInvalid.length) {
+    console.log(`  note: skipped ${stats.skippedInvalid.length} path(s) with names invalid on this host: ${stats.skippedInvalid.slice(0, 5).join(', ')}${stats.skippedInvalid.length > 5 ? ', ...' : ''}`);
   }
 }
 

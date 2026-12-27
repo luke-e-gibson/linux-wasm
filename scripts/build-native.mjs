@@ -955,13 +955,11 @@ function planPackage(root, pkg, opts, dependencyPlans = []) {
   const lockPath = join(pkg.dir, 'build.lock');
   const lockInfo = readBuildLock(lockPath);
   const lockMatches = lockInfo.valid && lockInfo.lock.hash === snapshot.hash;
-  const artifactsPresent = artifacts.length > 0 && missing.length === 0;
+  const artifactsPresent = missing.length === 0;
   const upToDate = artifactsPresent && lockMatches;
 
   let buildReason = '';
-  if (artifacts.length === 0) {
-    buildReason = 'no artifacts declared';
-  } else if (missing.length > 0) {
+  if (missing.length > 0) {
     buildReason = `missing artifacts: ${missing.map((artifact) => artifact.display).join(', ')}`;
   } else if (!lockInfo.present) {
     buildReason = 'no build.lock';

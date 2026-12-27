@@ -37,8 +37,8 @@ const O_CLOEXEC = 0x80000;
 const FILESYSTEM_SYSCALLS = new Set([2n, 4n, 5n, 6n, 8n, 21n, 40n, 59n, 80n, 81n, 82n,
   83n, 84n, 87n, 89n, 137n, 217n, 235n, 257n, 258n, 261n, 262n, 263n, 267n, 269n,
   280n, 332n]);
-const R = { rax: 2216, rdx: 2264, rsi: 2280, rdi: 2296, rsp: 2312, rip: 2472,
-  r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
+const R = { rax: 2216, rbx: 2232, rcx: 2248, rdx: 2264, rsi: 2280, rdi: 2296,
+  rsp: 2312, rip: 2472, r10: 2376, r8: 2344, r9: 2360, fs: 2168, gs: 2152 };
 
 type PrecompiledBase = [string, number];
 type ProgramHeaderInfo = { addr?: bigint; count?: bigint; base?: bigint; entry?: bigint };
@@ -121,6 +121,8 @@ type Process = {
   mapped: bigint;
   signalMask: bigint;
   signalActions: Map<bigint, bigint[]>;
+  robustList?: bigint;
+  rseq?: bigint;
   cwd: string;
   fds: Map<number, FileDescriptor>;
   cloexec: Set<number>;
@@ -1826,6 +1828,31 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
       store(c, 8, 1n); // single CPU: bit 0
       return 8n;
     }
+    if (nr === 273n) { // set_robust_list
+      if (b !== 24n) return -22n; // -EINVAL
+      current.robustList = a;
+      return 0n;
+    }
+    if (nr === 274n) { // get_robust_list
+      const pid = signed32(a);
+      if (pid !== 0 && pid !== current.pid) return -3n; // -ESRCH
+      if (b !== 0n) store(b, 8, current.robustList ?? 0n);
+      if (c !== 0n) store(c, 8, 24n);
+      return 0n;
+    }
+    if (nr === 334n) { // rseq
+      const length = Number(BigInt.asUintN(32, b));
+      const flags = signed32(c);
+      const signature = Number(BigInt.asUintN(32, get('r10')));
+      if (length !== 32 || flags !== 0 || signature !== 0) return -22n;
+      if (a === 0n) return -14n; // -EFAULT
+      store(a, 4, 0n); // cpu_id_start
+      store(a + 4n, 4, 0n); // cpu_id
+      store(a + 20n, 4, 0n); // node_id
+      store(a + 24n, 4, 0n); // mm_cid
+      current.rseq = a;
+      return 0n;
+    }
     if (nr === 200n) { // tkill
       const tid = signed32(a), signal = signed32(b);
       if (signal < 0 || signal > 64) return -22n; // -EINVAL
@@ -2486,7 +2513,51 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
         return mem;
       };
     }
-    if (name === '__remill_sync_hyper_call') return (_, mem) => mem;
+    if (name === '__remill_sync_hyper_call') return (_, mem, kind) => {
+      const call = Number(kind);
+      if (call === 0x102) { // CPUID
+        const leaf = Number(get('rax') & 0xffffffffn);
+        const subleaf = Number(get('rcx') & 0xffffffffn);
+        let eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (leaf === 0) {
+          eax = 0x0d; // max basic leaf
+          ebx = 0x756e6547; // "Genu"
+          edx = 0x49656e69; // "ineI"
+          ecx = 0x6c65746e; // "ntel"
+        } else if (leaf === 1) {
+          eax = 0x000906e9;
+          ebx = 0x00100800;
+          ecx = 0; // no optional SIMD features advertised
+          edx = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) |
+            (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) |
+            (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) |
+            (1 << 17) | (1 << 19) | (1 << 23) | (1 << 24) | (1 << 25) |
+            (1 << 26) | (1 << 27);
+        } else if (leaf === 0x80000000) {
+          eax = 0x80000008;
+        } else if (leaf === 0x80000001) {
+          edx = (1 << 11) | (1 << 20) | (1 << 29); // SYSCALL, NX, LM
+        } else if (leaf === 0x80000008) {
+          eax = 0x00003030;
+        } else if (leaf === 7 && subleaf === 0) {
+          // No AVX2/BMI/etc. advertised; baseline SSE2 only.
+        }
+        set('rax', BigInt(eax));
+        set('rbx', BigInt(ebx));
+        set('rcx', BigInt(ecx));
+        set('rdx', BigInt(edx));
+      } else if (call === 0x103 || call === 0x104) { // RDTSC / RDTSCP
+        const tsc = BigInt(Date.now()) * 1000000n;
+        set('rax', tsc & 0xffffffffn);
+        set('rdx', (tsc >> 32n) & 0xffffffffn);
+        if (call === 0x104) set('rcx', 0n);
+      } else if (call === 0x105) { // XGETBV
+        const selector = Number(get('rcx') & 0xffffffffn);
+        set('rax', selector === 0 ? 1n : 0n); // x87 state enabled
+        set('rdx', 0n);
+      }
+      return mem;
+    };
     if (name === '__remill_async_hyper_call')
       return (_, pc, mem) => {
         set('rax', syscall(pc));

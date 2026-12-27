@@ -1,7 +1,10 @@
 import { lift } from '../compiler/remill.ts';
 import { compile } from '../compiler/compile.ts';
 import { loadElf, planLoad } from './linux.ts';
-import { FILESYSTEM_BUFFER_CAPACITY, INPUT_CAPACITY } from './guest.ts';
+import {
+  DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, FILESYSTEM_BUFFER_CAPACITY,
+  INPUT_CAPACITY, STDIN_COLS_INDEX, STDIN_HEADER_SIZE, STDIN_ROWS_INDEX,
+} from './guest.ts';
 import { MAX_LAZY_FILE_SIZE } from './filesystem.ts';
 import { PROCESS_TABLE_CAPACITY, ProcessTableWriter, processComm } from './process-table.ts';
 import { diskEntryPath, isDiskIndex, readDiskFile, resolveDiskPath, type DiskIndex } from './disk.ts';
@@ -334,7 +337,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
   };
   let compiledCount = 0, cachedCount = 0, precompiledCount = 0, total = 0;
   const fileHeaderSize = 16;
-  const stdinBuffer = attachInput ? new SharedArrayBuffer(8 + INPUT_CAPACITY) : null;
+  const stdinBuffer = attachInput ? new SharedArrayBuffer(STDIN_HEADER_SIZE + INPUT_CAPACITY) : null;
   const filesystemBuffer = new SharedArrayBuffer(8 + FILESYSTEM_BUFFER_CAPACITY);
   const processTableBuffer = new SharedArrayBuffer(PROCESS_TABLE_CAPACITY);
   const processTable = new ProcessTableWriter(processTableBuffer);
@@ -731,11 +734,20 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
     };
     window.addEventListener('function-cache-cleared', disableCache);
     if (stdinBuffer) {
-      const index = new Int32Array(stdinBuffer, 0, 2);
-      const bytes = new Uint8Array(stdinBuffer, 8);
+      const index = new Int32Array(stdinBuffer, 0, 4);
+      const bytes = new Uint8Array(stdinBuffer, STDIN_HEADER_SIZE);
       const encoder = new TextEncoder();
+      Atomics.store(index, STDIN_COLS_INDEX, DEFAULT_TERMINAL_COLS);
+      Atomics.store(index, STDIN_ROWS_INDEX, DEFAULT_TERMINAL_ROWS);
+      const setTerminalSize = (cols, rows) => {
+        if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
+        Atomics.store(index, STDIN_COLS_INDEX,
+          Math.max(1, Math.min(65535, Math.floor(cols))));
+        Atomics.store(index, STDIN_ROWS_INDEX,
+          Math.max(1, Math.min(65535, Math.floor(rows))));
+      };
       const writeInput = (text) => {
-        const input = encoder.encode(text.replace(/\r/g, '\n'));
+        const input = encoder.encode(text.replace(/\r\n/g, '\n'));
         const head = Atomics.load(index, 0) >>> 0;
         const tail = Atomics.load(index, 1) >>> 0;
         const used = (tail - head) >>> 0;
@@ -748,7 +760,7 @@ export async function runImage(disk: DiskIndex, exePath: string, out = console.l
         Atomics.store(index, 1, (tail + input.length) | 0);
         Atomics.notify(index, 1);
       };
-      inputSubscription = attachInput(writeInput);
+      inputSubscription = attachInput(writeInput, setTerminalSize);
     }
     startWorker({ pid: 1, registry: rootRegistry });
   });

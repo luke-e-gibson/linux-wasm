@@ -119,6 +119,7 @@ async function start() {
     // executable's chunks and precache are range-fetched from the same file.
     const diskUrl = diskUrlFor(selectedDisk);
     const disk = await fetchDiskIndex(diskUrl);
+    fitAddon.fit();
 
     // Boot bin/sh from the disk in an interactive shell, and connect the
     // terminal to it. Send every key, including control characters and tab,
@@ -129,10 +130,22 @@ async function start() {
       selectedDisk.init || "/bin/sh",
       (t) => term.write(t),
       ["sh", "-i"],
-      (writeInput) => {
-        return term.onData((data) => {
-          writeInput(data);
+      (writeInput, setSize) => {
+        const sendSize = () => setSize(term.cols, term.rows);
+        sendSize();
+        const dataSubscription = term.onData((data) => writeInput(data));
+        const resizeSubscription = term.onResize(({ cols, rows }) => {
+          setSize(cols, rows);
         });
+        const onWindowResize = () => fitAddon.fit();
+        window.addEventListener("resize", onWindowResize);
+        return {
+          dispose() {
+            dataSubscription.dispose();
+            resizeSubscription.dispose();
+            window.removeEventListener("resize", onWindowResize);
+          },
+        };
       },
       {
        

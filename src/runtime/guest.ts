@@ -2142,6 +2142,11 @@ export function createGuest(segments, translate, out, phdr: ProgramHeaderInfo = 
           return separator < 0 ? [entry, ''] : [entry.slice(0, separator), entry.slice(separator + 1)];
         })), imageId, bytes, precompiledBases, load);
     }
+    if (nr === 201n) { // time
+      const seconds = BigInt(Math.floor(Date.now() / 1000));
+      if (a !== 0n) store(a, 8, seconds);
+      return seconds;
+    }
     if (nr === 96n) { // gettimeofday
       const now = Date.now();
       store(a, 8, BigInt(Math.floor(now / 1000)));
